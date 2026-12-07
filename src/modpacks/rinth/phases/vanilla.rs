@@ -5,14 +5,14 @@
 //! downloader; the installer's custom `T` governs mod-file downloads only.
 
 use super::super::installer::RinthInstallState;
-use crate::engine::{Downloader, FileDownloader};
+use crate::engine::FileDownloader;
 use crate::error::Result;
-use crate::minecraft::{MinecraftDownloadState, MinecraftDownloader};
+use crate::minecraft::installer::{InstallState, Installer};
 use crate::modpacks::rinth::steps::{RinthCtx, RinthStep};
 
 /// Polls the pack's `dependencies.minecraft` install, one batch per call.
 pub(crate) struct VanillaStep {
-    vanilla: Option<MinecraftDownloader<Downloader>>,
+    vanilla: Option<Installer>,
 }
 
 impl VanillaStep {
@@ -22,9 +22,13 @@ impl VanillaStep {
 
     /// Batches still pending in the vanilla queue (0 before init or done).
     pub(crate) fn requests_left(&self) -> usize {
-        self.vanilla
-            .as_ref()
-            .map_or(0, MinecraftDownloader::requests_left)
+        self.vanilla.as_ref().map_or(0, |i| {
+            if i.progress() == InstallState::Completed {
+                0
+            } else {
+                1
+            }
+        })
     }
 }
 
@@ -46,26 +50,23 @@ impl RinthStep for VanillaStep {
         let dl = match self.vanilla.as_mut() {
             Some(dl) => dl,
             None => {
-                let dl =
-                    MinecraftDownloader::<Downloader>::init(ctx.instance_dir, &version).await?;
+                let dl = Installer::new(ctx.instance_dir.to_owned(), &version).await?;
                 self.vanilla.insert(dl)
             }
         };
-        match dl.progress().await? {
-            MinecraftDownloadState::Completed => Ok(RinthInstallState::CopyingOverrides),
+        match dl.next_state().await {
+            Some(InstallState::Completed) => Ok(RinthInstallState::CopyingOverrides),
             _ => Ok(RinthInstallState::InstallingMinecraft),
         }
     }
 }
-
-// region:    --- Tests
 
 #[cfg(test)]
 mod tests {
     use mine_data_structs::rinth::{PackMeta, Side};
 
     use super::*;
-    use crate::config::DownloaderConfig;
+    use crate::{config::DownloaderConfig, engine::Downloader};
 
     type TestResult<T> = core::result::Result<T, Box<dyn std::error::Error>>;
 
@@ -96,5 +97,3 @@ mod tests {
         Ok(())
     }
 }
-
-// endregion: --- Tests

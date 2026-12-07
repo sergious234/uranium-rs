@@ -9,6 +9,7 @@ use rayon::iter::{ParallelBridge, ParallelIterator};
 use super::super::list_instances;
 use crate::common::hash::rinth_hash;
 use crate::error::{Result, UraniumError};
+use crate::minecraft::client;
 use crate::minecraft::verify::types::VersionCheckResult;
 
 const ASSETS_PATH: &str = "assets/";
@@ -25,7 +26,7 @@ impl InstallationVerifier {
         let instances = list_instances().await?;
         let instance_url = instances
             .get_instance_url(version_id)
-            .ok_or(UraniumError::OtherWithReason(format!(
+            .ok_or(UraniumError::Other(format!(
                 "Version {version_id} doesn't exist"
             )))?;
         let requester = reqwest::Client::new();
@@ -83,10 +84,23 @@ impl InstallationVerifier {
                     .clone()
                     + ".jar",
             );
+
         let client = self
             .minecraft_instance
             .downloads
-            .get("client")?;
+            .get("client");
+
+        if client.is_none() {
+            error!(
+                "There is no \"client\" key in the downloads Map, {:#?}",
+                self.minecraft_instance
+                    .downloads
+            );
+            return None;
+        }
+
+        let client = client.unwrap();
+
         if !client_path.exists() {
             error!("Client doesn't exist: {client_path:?}");
             Some(client)
@@ -108,7 +122,9 @@ impl InstallationVerifier {
             .join("indexes")
             .join(&index.id)
             .with_extension("json");
+
         if !index_path.exists() {
+            error!("There is no index");
             return Some(index);
         }
         use std::fs;
@@ -121,6 +137,7 @@ impl InstallationVerifier {
         hasher.update(data.as_bytes());
         let h = format!("{:x}", hasher.finalize());
         if index.sha1 != h {
+            println!("Wrong hash for {:?}, {}-{}", index_path, index.sha1, h);
             error!("Wrong hash for {:?}, {}-{}", index_path, index.sha1, h);
             return Some(index);
         }
@@ -150,12 +167,24 @@ impl InstallationVerifier {
         let bad_objects: Vec<_> = fixed_data
             .par_bridge()
             .filter_map(|(lib_path, hash, lib)| {
-                if let Ok(false) = verify_file_hash(&lib_path, hash) {
-                    error!("Wrong hash for {lib_path:?}, {hash}");
-                    Some(lib)
-                } else {
-                    None
+                match verify_file_hash(&lib_path, hash) {
+                    Ok(false) => {
+                        error!("Wrong hash for {lib_path:?}, {hash}");
+                        Some(lib)
+                    },
+                    Err(e) => {
+                        error!("There was an error verifying {lib_path:?}: {e}");
+                        Some(lib)
+                    }
+                    _ => None,
                 }
+
+                // if let Ok(false) = verify_file_hash(&lib_path, hash) {
+                //     error!("Wrong hash for {lib_path:?}, {hash}");
+                //     Some(lib)
+                // } else {
+                //     None
+                // }
             })
             .collect();
         Box::from(bad_objects)
@@ -180,7 +209,7 @@ impl InstallationVerifier {
                     }
                     Err(e) => {
                         error!("Error verifying: {}", e);
-                        None
+                        Some(data)
                     }
                     _ => None,
                 }
@@ -200,6 +229,199 @@ fn verify_file_hash(file_path: &Path, expected_hash: &str) -> Result<bool> {
     }
     let actual_hash = rinth_hash(file_path)?;
     Ok(actual_hash.to_lowercase() == expected_hash.to_lowercase())
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use crate::test_support::{TestResult, dummy_library, dummy_root, sha1_hex};
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        verifier: InstallationVerifier,
+        client_path: PathBuf,
+        lib_path: PathBuf,
+        object_path: PathBuf,
+        index_path: PathBuf,
+    }
+
+    fn build_valid_installation() -> TestResult<Fixture> {
+        let dir = tempfile::tempdir()?;
+        let root_dir = dir.path();
+
+        // Client jar
+        let client_bytes = b"fake-client-jar";
+        let client_sha1 = sha1_hex(client_bytes);
+        let client_path = root_dir.join("versions/1.21/1.21.jar");
+        std::fs::create_dir_all(client_path.parent().unwrap())?;
+        std::fs::write(&client_path, client_bytes)?;
+
+        // Library jar
+        let lib_bytes = b"fake-library-jar";
+        let lib_sha1 = sha1_hex(lib_bytes);
+        let lib_rel = "org/example/lib/1.0/lib-1.0.jar";
+        let lib_path = root_dir
+            .join("libraries")
+            .join(lib_rel);
+        std::fs::create_dir_all(lib_path.parent().unwrap())?;
+        std::fs::write(&lib_path, lib_bytes)?;
+
+        // Asset object
+        let obj_bytes = b"fake-asset-object";
+        let obj_sha1 = sha1_hex(obj_bytes);
+        let object_path = root_dir
+            .join("assets/objects")
+            .join(&obj_sha1[..2])
+            .join(&obj_sha1);
+        std::fs::create_dir_all(object_path.parent().unwrap())?;
+        std::fs::write(&object_path, obj_bytes)?;
+
+        let mut resources = Resources {
+            objects: Default::default(),
+        };
+        resources.objects.insert(
+            "minecraft/sounds/a.ogg".to_owned(),
+            ObjectData {
+                hash: obj_sha1.clone(),
+                size: obj_bytes.len(),
+            },
+        );
+
+        // Asset index file on disk (hash matches Mojang's spaced JSON format)
+        let index_json = serde_json::to_string(&resources)?;
+        let spaced_index_json = index_json
+            .replace(":", ": ")
+            .replace(",", ", ");
+        let index_sha1 = sha1_hex(spaced_index_json.as_bytes());
+        let index_path = root_dir.join("assets/indexes/17.json");
+        std::fs::create_dir_all(index_path.parent().unwrap())?;
+        std::fs::write(&index_path, &index_json)?;
+
+        let asset_index = AssetIndex {
+            id: "17".into(),
+            sha1: index_sha1,
+            size: index_json.len(),
+            total_size: obj_bytes.len() as u128,
+            url: "https://example.com/17.json".into(),
+        };
+
+        let minecraft_instance = dummy_root(
+            "1.21",
+            Some(DownloadData {
+                sha1: client_sha1,
+                size: client_bytes.len(),
+                url: "https://example.com/client.jar".into(),
+            }),
+            Box::new([dummy_library("org.example:lib:1.0", lib_rel, &lib_sha1)]),
+            asset_index,
+        );
+
+        let verifier = InstallationVerifier {
+            minecraft_path: root_dir.to_path_buf(),
+            minecraft_instance,
+            resources,
+        };
+
+        Ok(Fixture {
+            dir,
+            verifier,
+            client_path,
+            lib_path,
+            object_path,
+            index_path,
+        })
+    }
+
+    #[test]
+    fn verify_reports_zero_problems_for_valid_installation() -> TestResult<()> {
+        let f = build_valid_installation()?;
+        let _keep = &f.dir;
+        let res = f.verifier.verify();
+        assert!(
+            res.is_valid(),
+            "expected valid installation, got {} problems (libs={}, objs={}, index={}, client={})",
+            res.total_problems(),
+            res.libs.len(),
+            res.objects.len(),
+            res.index.is_some(),
+            res.client.is_some(),
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verify_reports_missing_and_corrupt_client() -> TestResult<()> {
+        let f = build_valid_installation()?;
+        std::fs::remove_file(&f.client_path)?;
+        assert!(
+            f.verifier
+                .verify()
+                .client
+                .is_some()
+        );
+
+        std::fs::write(&f.client_path, b"corrupted-client")?;
+        assert!(
+            f.verifier
+                .verify()
+                .client
+                .is_some()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verify_reports_corrupt_library() -> TestResult<()> {
+        let f = build_valid_installation()?;
+        std::fs::write(&f.lib_path, b"corrupted-lib")?;
+        let res = f.verifier.verify();
+        assert_eq!(res.libs.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn verify_reports_missing_library() -> TestResult<()> {
+        let f = build_valid_installation()?;
+        std::fs::remove_file(&f.lib_path)?;
+        let res = f.verifier.verify();
+        assert_eq!(
+            res.libs.len(),
+            1,
+            "missing library file should be reported as a problem"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verify_reports_corrupt_asset_object() -> TestResult<()> {
+        let f = build_valid_installation()?;
+        std::fs::write(&f.object_path, b"corrupted-asset")?;
+        let res = f.verifier.verify();
+        assert_eq!(res.objects.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn verify_reports_missing_asset_object() -> TestResult<()> {
+        let f = build_valid_installation()?;
+        std::fs::remove_file(&f.object_path)?;
+        let res = f.verifier.verify();
+        assert_eq!(
+            res.objects.len(),
+            1,
+            "missing asset object should be reported as a problem"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn verify_reports_missing_asset_index() -> TestResult<()> {
+        let f = build_valid_installation()?;
+        std::fs::remove_file(&f.index_path)?;
+        let res = f.verifier.verify();
+        assert!(res.index.is_some());
+        Ok(())
+    }
 }
 
 #[cfg(feature = "integration-tests")]

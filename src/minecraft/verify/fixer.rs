@@ -9,7 +9,7 @@ use crate::minecraft::{get_index_path, get_lib_path};
 ///
 /// Generic over `D: FileDownloader` (DIP) — callers can inject their own
 /// downloader via `with_downloader`, or use the default `Downloader`.
-pub struct InstallationFixer<D: FileDownloader = Downloader> {
+struct InstallationFixer<D: FileDownloader = Downloader> {
     data: Vec<DownloadableObject>,
     _marker: std::marker::PhantomData<D>,
 }
@@ -142,8 +142,6 @@ mod tests {
             url: "https://example.com/index.json".into(),
         }
     }
-
-    // -- Tests
 
     #[test]
     fn adds_objects() {

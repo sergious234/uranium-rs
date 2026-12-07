@@ -1,11 +1,7 @@
-// region:    --- Modules
-
 mod fixer;
 mod types;
 mod verifier;
 
-pub use fixer::InstallationFixer;
-pub use types::VersionCheckResult;
+pub use fixer::DefaultInstallationFixer;
 pub use verifier::InstallationVerifier;
-
-// endregion: --- Modules
+pub use types::VersionCheckResult;

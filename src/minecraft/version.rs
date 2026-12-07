@@ -47,7 +47,7 @@ pub async fn fetch_root(requester: &Client, minecraft_version: &str) -> Result<R
     let instances = list_instances().await?;
     let instance_url = instances
         .get_instance_url(minecraft_version)
-        .ok_or(UraniumError::OtherWithReason(format!(
+        .ok_or(UraniumError::Other(format!(
             "Version {minecraft_version} doesn't exist"
         )))?;
     let root: Root = requester

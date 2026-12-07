@@ -7,29 +7,9 @@ use log::info;
 use crate::common::constants::EXECUTABLE_MODE;
 use crate::engine::{DownloadableObject, FileDownloader, HashType};
 use crate::error::{Result, UraniumError};
-use crate::minecraft::MinecraftDownloadState;
-use crate::minecraft::steps::{InstallCtx, InstallStep};
+use crate::minecraft::steps::InstallCtx;
 
-// region:    --- ClientStep (DownloadingVersion)
-
-pub struct ClientStep;
-
-#[allow(async_fn_in_trait)]
-impl InstallStep for ClientStep {
-    async fn run<T: FileDownloader + Send + Sync>(
-        &mut self,
-        ctx: &mut InstallCtx<'_, T>,
-    ) -> Result<MinecraftDownloadState> {
-        create_version_folder(ctx).await?;
-        Ok(MinecraftDownloadState::DownloadingAssets)
-    }
-}
-
-// endregion: --- ClientStep
-
-// region:    --- Version filesystem helpers
-//
-async fn create_version_folder<T: FileDownloader + Send + Sync>(
+pub(crate) async fn install_client<T: FileDownloader + Send + Sync>(
     ctx: &mut InstallCtx<'_, T>,
 ) -> Result<()> {
     let instance_folder = ctx
@@ -37,10 +17,12 @@ async fn create_version_folder<T: FileDownloader + Send + Sync>(
         .join("versions")
         .join(&ctx.instance.id);
 
-    info!("Instance folder: {instance_folder:?}");
-
     if !instance_folder.exists() {
-        std::fs::create_dir_all(&instance_folder)?;
+        std::fs::create_dir_all(&instance_folder).map_err(|e| {
+            UraniumError::other(format!(
+                "Couldn't create instance folder {instance_folder:?}: {e}",
+            ))
+        })?;
     }
 
     check_client(ctx, &instance_folder).await?;
@@ -53,14 +35,7 @@ async fn check_client<T: FileDownloader + Send + Sync>(
     instance_folder: &Path,
 ) -> Result<()> {
     let client_path = instance_folder.join(ctx.instance.id.clone() + ".jar");
-    if !client_path.exists() {
-        download_client(ctx, client_path).await?;
-    } else {
-        std::fs::set_permissions(
-            &client_path,
-            std::fs::Permissions::from_mode(EXECUTABLE_MODE),
-        )?;
-    }
+    download_client(ctx, client_path.clone()).await?;
     Ok(())
 }
 
@@ -75,7 +50,7 @@ async fn download_client<T: FileDownloader + Send + Sync>(
         .downloads
         .get(CLIENT)
         .map(|i| (&i.url, i.sha1.to_string()))
-        .ok_or(UraniumError::OtherWithReason(
+        .ok_or(UraniumError::Other(
             "Client .jar not found in the minecraft instance".to_owned(),
         ))?;
     let obj = DownloadableObject::new(url, &client_path, Some(HashType::Sha1(hash)));
@@ -84,11 +59,20 @@ async fn download_client<T: FileDownloader + Send + Sync>(
     // Pre-create the jar so the exec bit survives the later
     // truncate-in-place write (empty files never hash-match, so the
     // entry stays queued).
-    std::fs::File::create(&client_path)?;
-    Ok(std::fs::set_permissions(
-        &client_path,
-        std::fs::Permissions::from_mode(EXECUTABLE_MODE),
-    )?)
+
+    tokio::fs::File::create(&client_path).await.map_err(|e| {
+        UraniumError::Other(format!("Couldn't create the client file {client_path:?}: {e}"))
+    })?;
+
+    #[cfg(target_os = "linux")]
+    {
+        std::fs::set_permissions(
+            &client_path,
+            std::fs::Permissions::from_mode(EXECUTABLE_MODE),
+        )?
+    }
+
+    Ok(())
 }
 
 fn check_instance<T: FileDownloader>(
@@ -100,27 +84,149 @@ fn check_instance<T: FileDownloader>(
         info!("Writing client json!");
         let mut instance_file = std::fs::File::create(instance_path)?;
         let content = serde_json::to_string(ctx.instance)
-            .map_err(|e| UraniumError::OtherWithReason(e.to_string()))?;
+            .map_err(|e| UraniumError::Other(e.to_string()))?;
         instance_file.write_all(content.as_bytes())?;
     }
     Ok(())
 }
 
-// endregion: --- Version filesystem helpers
-
-// region:    --- Path helpers
-
-pub fn get_index_path(installation_path: &Path, index_name: &Path) -> PathBuf {
+pub(crate) fn get_index_path(installation_path: &Path, index_name: &Path) -> PathBuf {
     installation_path
         .join("assets")
         .join("indexes")
         .join(index_name)
 }
 
-pub fn get_lib_path(installation_path: &Path, lib_path: &Path) -> PathBuf {
+pub(crate) fn get_lib_path(installation_path: &Path, lib_path: &Path) -> PathBuf {
     installation_path
         .join("libraries")
         .join(lib_path)
 }
 
-// endregion: --- Path helpers
+#[cfg(test)]
+mod tests {
+    use mine_data_structs::minecraft::{AssetIndex, DownloadData};
+
+    use super::*;
+    use crate::test_support::{FakeDownloader, TestResult, dummy_root};
+
+    fn sample_asset_index() -> AssetIndex {
+        AssetIndex {
+            id: "17".into(),
+            sha1: "000".into(),
+            size: 0,
+            total_size: 0,
+            url: "https://example.com/17.json".into(),
+        }
+    }
+
+    #[tokio::test]
+    async fn install_client_queues_jar_writes_version_json_and_sets_exec_bit() -> TestResult<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dummy_root(
+            "1.21.4",
+            Some(DownloadData {
+                sha1: "abc123".into(),
+                size: 42,
+                url: "https://example.com/client.jar".into(),
+            }),
+            Box::new([]),
+            sample_asset_index(),
+        );
+        let requester = reqwest::Client::new();
+        let mut dl = FakeDownloader::new();
+        let mut ctx = InstallCtx {
+            dot_minecraft_path: dir.path(),
+            instance: &root,
+            requester: &requester,
+            downloader: &mut dl,
+        };
+
+        install_client(&mut ctx).await?;
+
+        let version_dir = dir.path().join("versions/1.21.4");
+        let jar_path = version_dir.join("1.21.4.jar");
+        let json_path = version_dir.join("1.21.4.json");
+
+        assert_eq!(dl.objects.len(), 1);
+        assert_eq!(dl.objects[0].url, "https://example.com/client.jar");
+        assert_eq!(dl.objects[0].path, jar_path);
+        assert!(matches!(dl.objects[0].hash, Some(HashType::Sha1(ref h)) if h == "abc123"));
+        assert!(jar_path.exists());
+        assert!(json_path.exists());
+
+        #[cfg(target_os = "linux")]
+        {
+            let mode = std::fs::metadata(&jar_path)?.permissions().mode() & 0o777;
+            assert_eq!(mode, EXECUTABLE_MODE);
+        }
+
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn install_client_errors_when_client_download_missing() -> TestResult<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dummy_root("1.21.4", None, Box::new([]), sample_asset_index());
+        let requester = reqwest::Client::new();
+        let mut dl = FakeDownloader::new();
+        let mut ctx = InstallCtx {
+            dot_minecraft_path: dir.path(),
+            instance: &root,
+            requester: &requester,
+            downloader: &mut dl,
+        };
+
+        let err = install_client(&mut ctx)
+            .await
+            .expect_err("missing client entry should fail");
+        assert!(matches!(err, UraniumError::Other(_)));
+        assert!(dl.objects.is_empty());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn install_client_preserves_existing_version_json() -> TestResult<()> {
+        let dir = tempfile::tempdir()?;
+        let version_dir = dir.path().join("versions/1.21.4");
+        std::fs::create_dir_all(&version_dir)?;
+        let json_path = version_dir.join("1.21.4.json");
+        std::fs::write(&json_path, r#"{"custom":"keep-me"}"#)?;
+
+        let root = dummy_root(
+            "1.21.4",
+            Some(DownloadData {
+                sha1: "abc123".into(),
+                size: 42,
+                url: "https://example.com/client.jar".into(),
+            }),
+            Box::new([]),
+            sample_asset_index(),
+        );
+        let requester = reqwest::Client::new();
+        let mut dl = FakeDownloader::new();
+        let mut ctx = InstallCtx {
+            dot_minecraft_path: dir.path(),
+            instance: &root,
+            requester: &requester,
+            downloader: &mut dl,
+        };
+
+        install_client(&mut ctx).await?;
+
+        assert_eq!(std::fs::read_to_string(&json_path)?, r#"{"custom":"keep-me"}"#);
+        Ok(())
+    }
+
+    #[test]
+    fn path_helpers_join_expected_subdirectories() {
+        assert_eq!(
+            get_index_path(Path::new("/mc"), Path::new("17.json")),
+            PathBuf::from("/mc/assets/indexes/17.json")
+        );
+        assert_eq!(
+            get_lib_path(Path::new("/mc"), Path::new("org/example/a.jar")),
+            PathBuf::from("/mc/libraries/org/example/a.jar")
+        );
+    }
+}

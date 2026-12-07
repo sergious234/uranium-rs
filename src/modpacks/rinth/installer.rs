@@ -27,10 +27,8 @@ use crate::common::constants::{RINTH_JSON, TEMP_DIR};
 use crate::common::fs::unzip_temp_pack_at;
 use crate::config::num_threads;
 use crate::engine::{DownloadableObject, FileDownloader};
-use crate::error::{Result, UraniumError};
+use crate::error::{Result, UraniumError, IoContext};
 use crate::modpacks::common::{PackSource, ensure_pack_dirs};
-
-// region:    --- State
 
 /// Observable install phase for progress reporting (e.g. a REST API).
 ///
@@ -87,10 +85,6 @@ impl From<&InnerState> for RinthInstallState {
         }
     }
 }
-
-// endregion: --- State
-
-// region:    --- Installer
 
 /// Installs a Modrinth pack (`.mrpack`) into a Minecraft instance.
 ///
@@ -245,15 +239,16 @@ impl<T: FileDownloader> RinthInstaller<T> {
     /// (internal).
     #[doc(hidden)]
     pub(crate) fn load_pack_at(zip_path: &Path, tmp: &Path) -> Result<RinthModpack> {
-        match unzip_temp_pack_at(zip_path, tmp) {
-            Err(UraniumError::CantCreateDir("temp_dir")) => {
-                // retry with cleaned tmp (unzip_temp_pack_at already removed
-                // stale dir)
-                unzip_temp_pack_at(zip_path, tmp)?
-            }
-            Err(e) => return Err(e),
-            Ok(_) => {}
-        }
+        unzip_temp_pack_at(zip_path, tmp)?;
+        // match unzip_temp_pack_at(zip_path, tmp) {
+        //     Err(UraniumError::CantCreateDir("temp_dir")) => {
+        //         // retry with cleaned tmp (unzip_temp_pack_at already removed
+        //         // stale dir)
+        //         unzip_temp_pack_at(zip_path, tmp)?
+        //     }
+        //     Err(e) => return Err(e),
+        //     Ok(_) => {}
+        // }
 
         match load_rinth_pack(tmp.join(RINTH_JSON)) {
             Some(manifest) => {
@@ -589,10 +584,6 @@ impl<T: FileDownloader> RinthInstaller<T> {
     }
 }
 
-// endregion: --- Installer
-
-// region:    --- Support
-
 /// Disambiguates scratch dirs of concurrent installs in one process.
 static INSTALL_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -602,7 +593,7 @@ static INSTALL_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// concurrent installs extracted their packs into the same directory. Each
 /// installer now gets `TEMP_DIR/mrpack-<pid>-<n>` instead.
 fn unique_tmp() -> Result<PathBuf> {
-    std::fs::create_dir_all(&*TEMP_DIR).map_err(|_| UraniumError::CantCreateDir("temp_dir"))?;
+    std::fs::create_dir_all(&*TEMP_DIR).io_context(|| "Couldn't create temp dir")?;
     Ok(TEMP_DIR.join(format!(
         "mrpack-{}-{}",
         std::process::id(),
@@ -621,10 +612,6 @@ pub(crate) fn file_to_object(file: &RinthMdFiles, dest: &Path) -> Option<Downloa
         Some(HashType::Sha1(file.get_sha1().to_owned())),
     ))
 }
-
-// endregion: --- Support
-
-// region:    --- One-shot
 
 /// Installs a Modrinth pack in one call (client side).
 ///
@@ -652,10 +639,6 @@ pub async fn rinth_pack_download<I: AsRef<Path>, J: AsRef<Path>>(
     installer.start().await?;
     Ok(())
 }
-
-// endregion: --- One-shot
-
-// region:    --- Tests
 
 #[cfg(test)]
 mod tests {
@@ -727,6 +710,200 @@ mod tests {
         );
         Ok(())
     }
-}
 
-// endregion: --- Tests
+    #[tokio::test]
+    async fn full_pipeline_streams_files_and_completes_with_fake_downloader() -> TestResult<()> {
+        let dest = tempfile::tempdir()?;
+        let manifest = RinthModpack::new_with(
+            "1.0.0".into(),
+            "demo".into(),
+            vec![
+                file("mods/a.jar", vec!["https://example.com/a.jar".into()]),
+                file("mods/b.jar", vec!["https://example.com/b.jar".into()]),
+            ],
+        );
+
+        let mut installer = RinthInstaller::from_pack(
+            manifest,
+            dest.path(),
+            crate::test_support::FakeDownloader::new().writing_files(),
+            Side::Client,
+        );
+
+        let mut seen = Vec::new();
+        loop {
+            let state = installer.progress().await?;
+            seen.push(state);
+            if state == RinthInstallState::Completed {
+                break;
+            }
+        }
+
+        assert_eq!(
+            seen,
+            vec![
+                RinthInstallState::CopyingOverrides,
+                RinthInstallState::DownloadingFiles,
+                RinthInstallState::DownloadingFiles,
+                RinthInstallState::Verifying,
+                RinthInstallState::Completed,
+            ]
+        );
+        assert!(dest.path().join("mods/a.jar").exists());
+        assert!(dest.path().join("mods/b.jar").exists());
+        assert!(installer.finished());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn fails_verification_when_downloaded_files_are_missing() -> TestResult<()> {
+        let dest = tempfile::tempdir()?;
+        let manifest = RinthModpack::new_with(
+            "1.0.0".into(),
+            "demo".into(),
+            vec![file("mods/a.jar", vec!["https://example.com/a.jar".into()])],
+        );
+
+        // FakeDownloader without `.writing_files()` simulates files never landing on disk.
+        let mut installer = RinthInstaller::from_pack(
+            manifest,
+            dest.path(),
+            crate::test_support::FakeDownloader::new(),
+            Side::Client,
+        );
+
+        let err = installer
+            .start()
+            .await
+            .expect_err("verify should catch missing file");
+        assert!(matches!(err, UraniumError::FileNotFound(_)));
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cleans_up_temp_dir_on_completion_and_copies_overrides() -> TestResult<()> {
+        let work = tempfile::tempdir()?;
+        let zip_path = work.path().join("pack.mrpack");
+        let tmp_dir = work.path().join("scratch");
+        let dest = work.path().join("instance");
+        std::fs::create_dir_all(&dest)?;
+
+        let manifest = RinthModpack::new_with(
+            "1.0.0".into(),
+            "zip-pack".into(),
+            vec![file("mods/a.jar", vec!["https://example.com/a.jar".into()])],
+        );
+        let manifest_json = serde_json::to_vec(&manifest)?;
+        crate::test_support::write_zip(
+            &zip_path,
+            &[
+                (RINTH_JSON, &manifest_json),
+                ("overrides/config/demo.cfg", b"ok=1"),
+            ],
+        )?;
+
+        let mut installer = RinthInstaller::with_downloader_at(
+            &zip_path,
+            &dest,
+            crate::test_support::FakeDownloader::new().writing_files(),
+            Side::Client,
+            &tmp_dir,
+        )?;
+        assert!(tmp_dir.exists(), "temp dir should exist after extraction");
+
+        let state = installer.start().await?;
+        assert_eq!(state, RinthInstallState::Completed);
+        assert!(
+            !tmp_dir.exists(),
+            "temp dir should be cleaned up on completion"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dest.join("config/demo.cfg"))?,
+            "ok=1"
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn cleans_up_temp_dir_on_error() -> TestResult<()> {
+        let work = tempfile::tempdir()?;
+        let zip_path = work.path().join("pack.mrpack");
+        let tmp_dir = work.path().join("scratch");
+        let dest = work.path().join("instance");
+        std::fs::create_dir_all(&dest)?;
+
+        let manifest = RinthModpack::new_with(
+            "1.0.0".into(),
+            "zip-pack".into(),
+            vec![file("mods/a.jar", vec!["https://example.com/a.jar".into()])],
+        );
+        let manifest_json = serde_json::to_vec(&manifest)?;
+        crate::test_support::write_zip(&zip_path, &[(RINTH_JSON, &manifest_json)])?;
+
+        let mut installer = RinthInstaller::with_downloader_at(
+            &zip_path,
+            &dest,
+            crate::test_support::FakeDownloader::new().failing_with("download failed"),
+            Side::Client,
+            &tmp_dir,
+        )?;
+        assert!(tmp_dir.exists());
+
+        let err = installer
+            .start()
+            .await
+            .expect_err("failing downloader should fail install");
+        assert!(err.to_string().contains("download failed"));
+        assert!(!tmp_dir.exists(), "temp dir should be cleaned up on error");
+        Ok(())
+    }
+
+    #[test]
+    fn filters_queued_files_by_side() {
+        use mine_data_structs::rinth::SideRequirement;
+
+        let dest = tempfile::tempdir().expect("tempdir");
+        let mut client_only = file("mods/client.jar", vec!["https://example.com/c.jar".into()]);
+        client_only.env = Env {
+            client: SideRequirement::Required,
+            server: SideRequirement::Unsupported,
+        };
+        let mut server_only = file("mods/server.jar", vec!["https://example.com/s.jar".into()]);
+        server_only.env = Env {
+            client: SideRequirement::Unsupported,
+            server: SideRequirement::Required,
+        };
+
+        let manifest = RinthModpack::new_with(
+            "1.0.0".into(),
+            "sided".into(),
+            vec![client_only, server_only],
+        );
+
+        let client_installer = RinthInstaller::from_pack(
+            manifest.clone(),
+            dest.path(),
+            crate::test_support::FakeDownloader::new(),
+            Side::Client,
+        );
+        assert_eq!(client_installer.downloader.objects.len(), 1);
+        assert!(
+            client_installer.downloader.objects[0]
+                .path
+                .ends_with("mods/client.jar")
+        );
+
+        let server_installer = RinthInstaller::from_pack(
+            manifest,
+            dest.path(),
+            crate::test_support::FakeDownloader::new(),
+            Side::Server,
+        );
+        assert_eq!(server_installer.downloader.objects.len(), 1);
+        assert!(
+            server_installer.downloader.objects[0]
+                .path
+                .ends_with("mods/server.jar")
+        );
+    }
+}

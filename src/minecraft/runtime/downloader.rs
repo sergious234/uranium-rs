@@ -24,31 +24,25 @@ impl<D: FileDownloader> RuntimeDownloader<D> {
         }
     }
 
-    /// Creates with an explicit downloader instance (for callers that
-    /// pre-configure `D`).
-    pub fn with_downloader(runtime: String, _downloader: D) -> Self {
-        Self::new(runtime)
-    }
-
     /// Fetches the runtime manifest, downloads all required files, and sets
     /// executable bits.
     pub async fn start(&mut self) -> Result<()> {
-        let mut dl = D::new();
-        self.start_with(&mut dl).await
+        self.start_with(&mut D::new())
+            .await
     }
 
     /// Same as `start` but re-uses an existing downloader instance.
     pub async fn start_with(&mut self, dl: &mut D) -> Result<()> {
         let client = Client::new();
+
         let runtimes = client
             .get(RUNTIMES_URL)
             .send()
             .await?
-            .text()
+            .json::<Runtimes>()
             .await?;
-        let val: Runtimes = serde_json::from_str(&runtimes)
-            .map_err(|e| UraniumError::other(format!("Failed to parse runtimes JSON: {e}")))?;
-        let runtime_url = self.get_runtime_url(&val)?;
+
+        let runtime_url = self.get_runtime_url(&runtimes)?;
         let runtime_files: RuntimeFiles = client
             .get(runtime_url)
             .send()
@@ -56,11 +50,23 @@ impl<D: FileDownloader> RuntimeDownloader<D> {
             .json()
             .await?;
 
-        let os = std::env::consts::OS;
-        let minecraft_root = get_minecraft_path()
+        let mc_root = get_minecraft_path()
             .ok_or(UraniumError::other("Could not determine minecraft path"))?;
-        let runtime_path =
-            minecraft_root.join(format!("runtime/{}/{}/{}", self.runtime, os, self.runtime));
+        let runtime_path = mc_root.join(format!(
+            "runtime/{}/{}/{}",
+            self.runtime,
+            std::env::consts::OS,
+            self.runtime
+        ));
+
+        tokio::fs::create_dir_all(&runtime_path)
+            .await
+            .map_err(|e| {
+                UraniumError::other(format!(
+                    "Couldn't create runtime dirs {:?}: {e}",
+                    runtime_path
+                ))
+            })?;
 
         let executables = runtime_files
             .files
@@ -93,7 +99,10 @@ impl<D: FileDownloader> RuntimeDownloader<D> {
         {
             use std::os::unix::fs::PermissionsExt;
             for path in executables {
-                std::fs::set_permissions(path, std::fs::Permissions::from_mode(EXECUTABLE_MODE))?;
+                std::fs::set_permissions(&path, std::fs::Permissions::from_mode(EXECUTABLE_MODE))
+                    .map_err(|e| {
+                    UraniumError::other(format!("Error at setting permissions for {:?}: {e}", path))
+                })?;
             }
         }
 
@@ -101,6 +110,11 @@ impl<D: FileDownloader> RuntimeDownloader<D> {
     }
 
     fn get_runtime_url<'a>(&self, val: &'a Runtimes) -> Result<&'a str> {
+        #[cfg(not(target_os = "linux"))]
+        {
+            todo!()
+        }
+
         let runtime_url = val
             .linux
             .get(&self.runtime)
@@ -114,10 +128,10 @@ impl<D: FileDownloader> RuntimeDownloader<D> {
     }
 }
 
-impl RuntimeDownloader<Downloader> {
-    /// Convenience: creates and runs with the default `Downloader`.
-    pub async fn download(runtime: String) -> Result<()> {
-        let mut r = Self::new(runtime);
-        r.start().await
-    }
-}
+// impl RuntimeDownloader<Downloader> {
+//     /// Convenience: creates and runs with the default `Downloader`.
+//     pub async fn download(runtime: String) -> Result<()> {
+//         let mut r = Self::new(runtime);
+//         r.start().await
+//     }
+// }

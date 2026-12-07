@@ -4,47 +4,13 @@ use log::error;
 use mine_data_structs::minecraft::{ObjectData, Resources};
 use tokio::io::AsyncWriteExt;
 
-use crate::engine::{DownloadableObject, FileDownloader, HashType};
-use crate::error::{Result, UraniumError};
-use crate::minecraft::MinecraftDownloadState;
-use crate::minecraft::steps::{InstallCtx, InstallStep};
+use crate::engine::{DownloadableObject, HashType};
+use crate::error::{IoContext, Result, UraniumError};
 
 pub const ASSETS_PATH: &str = "assets/";
 pub const OBJECTS_PATH: &str = "objects";
 
-// region:    --- AssetsStep (GettingSources)
-
-pub struct AssetsStep;
-
-#[allow(async_fn_in_trait)]
-impl InstallStep for AssetsStep {
-    async fn run<T: FileDownloader + Send + Sync>(
-        &mut self,
-        ctx: &mut InstallCtx<'_, T>,
-    ) -> Result<MinecraftDownloadState> {
-        let resources = get_resources(ctx.requester, ctx.instance).await?;
-
-        create_indexes(
-            ctx.dot_minecraft_path,
-            &ctx.instance.get_index_name(),
-            &resources,
-        )
-        .await?;
-        create_assets_folders(ctx.dot_minecraft_path, resources.objects.values())?;
-
-        let objects = get_assets_objects(ctx.dot_minecraft_path, resources);
-        ctx.downloader
-            .add_objects(objects);
-
-        Ok(MinecraftDownloadState::DownloadingVersion)
-    }
-}
-
-// endregion: --- AssetsStep
-
-// region:    --- Helpers (moved from installer.rs:541-626)
-
-async fn get_resources(
+pub(crate) async fn get_resources(
     requester: &reqwest::Client,
     instance: &mine_data_structs::minecraft::Root,
 ) -> Result<Resources> {
@@ -57,7 +23,7 @@ async fn get_resources(
     Ok(resources)
 }
 
-fn get_assets_objects(
+pub(crate) fn get_assets_objects(
     minecraft_path: &Path,
     resources: Resources,
 ) -> impl Iterator<Item = DownloadableObject> {
@@ -78,7 +44,7 @@ fn get_assets_objects(
         })
 }
 
-async fn create_indexes(
+pub(crate) async fn create_indexes(
     minecraft_path: &Path,
     index_name: &str,
     resources: &Resources,
@@ -88,49 +54,64 @@ async fn create_indexes(
         .join("indexes")
         .join(index_name);
     if let Some(parent) = indexes_path.parent() {
-        tokio::fs::create_dir_all(parent).await?;
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| {
+                UraniumError::Other(format!(
+                    "Couldn't create dir {indexes_path:?} for assets with error: {e:?}"
+                ))
+            })?;
     }
-    let mut indexes = tokio::fs::File::create(indexes_path).await?;
+
+    let mut indexes = tokio::fs::File::create(&indexes_path).await?;
     indexes
         .write_all(
             serde_json::to_string(resources)
-                .map_err(|err| UraniumError::OtherWithReason(err.to_string()))?
+                .map_err(|err| UraniumError::Other(err.to_string()))?
                 .as_bytes(),
         )
-        .await?;
-    // -- Flush + fsync so the index is durable before later steps read it
+        .await
+        .map(|e| {
+            UraniumError::Other(format!(
+                "Couldn't write the index file {indexes_path:?} with err: {e:?}"
+            ))
+        })?;
+
     indexes.flush().await?;
     indexes.sync_all().await?;
-    drop(indexes);
     Ok(())
 }
 
-fn create_assets_folders<'a>(
+pub(crate) fn create_assets_folders<'a>(
     minecraft_path: &Path,
     objects: impl Iterator<Item = &'a ObjectData>,
 ) -> Result<()> {
-    std::fs::create_dir_all(minecraft_path.join("assets/indexes")).map_err(|err| {
-        error!("Cant create assets/indexes: [{err}]");
-        UraniumError::CantCreateDir("assets/indexes")
-    })?;
-    std::fs::create_dir_all(minecraft_path.join("assets/objects")).map_err(|err| {
-        error!("Cant create assets/objects: [{err}]");
-        UraniumError::CantCreateDir("assets/objects")
-    })?;
-    let obj_path = minecraft_path
+    const INDEXES_PATH: &str = "assets/indexes";
+    std::fs::create_dir_all(minecraft_path.join(INDEXES_PATH))
+        .io_context(|| format!("Couldn't create {INDEXES_PATH}"))
+        .inspect_err(|e| error!("{e}"))?;
+
+    const ASSETS_PATH: &str = "assets/";
+    std::fs::create_dir_all(minecraft_path.join(ASSETS_PATH))
+        .io_context(|| format!("Couldn't create {ASSETS_PATH} dir"))
+        .inspect_err(|e| error!("{}", e))?;
+
+    let objs_dir = minecraft_path
         .join(ASSETS_PATH)
         .join(OBJECTS_PATH);
+
     for obj in objects {
+        println!("{:?}", obj);
         if let Some(parent) = obj.get_path().parent() {
-            std::fs::create_dir_all(obj_path.join(parent))?;
+            let obj_parent_dir = objs_dir.join(parent);
+            println!("creating parent for {:?}", obj_parent_dir);
+            std::fs::create_dir_all(&obj_parent_dir)
+                .io_context(|| format!("Couldn't create {obj_parent_dir:?}"))
+                .inspect_err(|e| error!("{}", e))?;
         }
     }
     Ok(())
 }
-
-// endregion: --- Helpers
-
-// region:    --- Tests
 
 #[cfg(test)]
 mod tests {
@@ -152,6 +133,73 @@ mod tests {
         assert_eq!(written, serde_json::to_string(&resources)?);
         Ok(())
     }
-}
 
-// endregion: --- Tests
+    #[test]
+    fn get_assets_objects_builds_expected_paths_urls_and_hashes() {
+        let hash = "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678".to_owned();
+        let mut resources = Resources {
+            objects: Default::default(),
+        };
+        resources.objects.insert(
+            "minecraft/sounds/click.ogg".to_owned(),
+            ObjectData {
+                hash: hash.clone(),
+                size: 256,
+            },
+        );
+
+        let items: Vec<DownloadableObject> =
+            get_assets_objects(Path::new("/mc"), resources).collect();
+        assert_eq!(items.len(), 1);
+        assert_eq!(
+            items[0].path,
+            PathBuf::from(format!("/mc/assets/objects/a1/{hash}"))
+        );
+        assert_eq!(
+            items[0].url,
+            format!("https://resources.download.minecraft.net/a1/{hash}")
+        );
+        assert!(matches!(items[0].hash, Some(HashType::Sha1(ref h)) if h == &hash));
+    }
+
+    #[test]
+    fn create_assets_folders_creates_index_and_object_prefix_dirs() -> TestResult<()> {
+        let dir = tempfile::tempdir()?;
+        let objs = [
+            ObjectData {
+                hash: "ab11223344556677889900aabbccddeeff001122".into(),
+                size: 10,
+            },
+            ObjectData {
+                hash: "cd99887766554433221100ffeeddccbbaa221100".into(),
+                size: 20,
+            },
+        ];
+
+        create_assets_folders(dir.path(), objs.iter())?;
+
+        assert!(
+            dir.path()
+                .join("assets/indexes")
+                .is_dir()
+        );
+        assert!(
+            dir.path()
+                .join("assets/objects")
+                .is_dir()
+        );
+        assert!(
+            dir.path()
+                .join("assets/objects/ab")
+                .is_dir(),
+            "expected assets/objects/ab directory to exist"
+        );
+        assert!(
+            dir.path()
+                .join("assets/objects/cd")
+                .is_dir(),
+            "expected assets/objects/cd directory to exist"
+        );
+        Ok(())
+    }
+}

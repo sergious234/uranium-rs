@@ -5,9 +5,7 @@ use log::{error, info};
 use mine_data_structs::minecraft::{Profile, ProfilesJson};
 
 use crate::common::constants::PROFILES_FILE;
-use crate::error::{Result, UraniumError};
-
-// region:    --- Profile helpers (moved from installer.rs:713)
+use crate::error::{IoContext, Result, UraniumError};
 
 pub fn add_instance(
     minecraft_path: &Path,
@@ -30,7 +28,7 @@ pub fn add_instance(
 
     let mut profiles: ProfilesJson = match serde_json::from_reader(File::open(&profiles_path)?) {
         Ok(v) => v,
-        Err(e) => Err(UraniumError::OtherWithReason(e.to_string()))?,
+        Err(e) => Err(UraniumError::Other(e.to_string()))?,
     };
 
     let icon = icon.unwrap_or("Grass");
@@ -49,13 +47,87 @@ pub fn add_instance(
         return Err(UraniumError::WrongFileFormat);
     };
 
-    if let Err(err) = std::fs::write(profiles_path, content) {
-        error!("Error writing the new profile");
-        return Err(err.into());
-    }
+    std::fs::write(&profiles_path, content)
+        .io_context(|| format!("Couldn't write {profiles_path:?}"))
+        .inspect_err(|e| error!("Error writing the new profile {e}"))?;
 
     info!("Profile added!");
     Ok(())
 }
 
-// endregion: --- Profile helpers
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TestResult;
+
+    fn seed_profiles_json(dir: &Path) -> TestResult<()> {
+        let initial = serde_json::json!({
+            "profiles": {},
+            "settings": {
+                "crashAssistance": true,
+                "enableAdvanced": false,
+                "enableAnalytics": false,
+                "enableHistorical": false,
+                "enableReleases": true,
+                "enableSnapshots": false,
+                "keepLauncherOpen": false,
+                "profileSorting": "ByLastPlayed",
+                "showGameLog": false,
+                "showMenu": false,
+                "soundOn": false
+            },
+            "version": 3
+        });
+        std::fs::write(dir.join(PROFILES_FILE), serde_json::to_string(&initial)?)?;
+        Ok(())
+    }
+
+    #[test]
+    fn add_instance_inserts_profile_into_existing_file() -> TestResult<()> {
+        let dir = tempfile::tempdir()?;
+        seed_profiles_json(dir.path())?;
+
+        add_instance(dir.path(), "1.21.4", "MyPack", Some("Furnace"))?;
+
+        let raw = std::fs::read_to_string(dir.path().join(PROFILES_FILE))?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw)?;
+        let entry = &parsed["profiles"]["MyPack"];
+        assert_eq!(entry["name"], "MyPack");
+        assert_eq!(entry["lastVersionId"], "1.21.4");
+        assert_eq!(entry["icon"], "Furnace");
+        Ok(())
+    }
+
+    #[test]
+    fn add_instance_defaults_icon_to_grass() -> TestResult<()> {
+        let dir = tempfile::tempdir()?;
+        seed_profiles_json(dir.path())?;
+
+        add_instance(dir.path(), "1.21.4", "Vanilla", None)?;
+
+        let raw = std::fs::read_to_string(dir.path().join(PROFILES_FILE))?;
+        let parsed: serde_json::Value = serde_json::from_str(&raw)?;
+        assert_eq!(parsed["profiles"]["Vanilla"]["icon"], "Grass");
+        Ok(())
+    }
+
+    #[test]
+    fn add_instance_errors_when_profiles_file_missing() -> TestResult<()> {
+        let dir = tempfile::tempdir()?;
+        let err = add_instance(dir.path(), "1.21.4", "Missing", None)
+            .expect_err("should fail without launcher_profiles.json");
+        assert!(matches!(err, UraniumError::FileNotFound(_)));
+        Ok(())
+    }
+
+    #[test]
+    fn add_instance_errors_on_malformed_profiles_json() -> TestResult<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join(PROFILES_FILE), "not valid json")?;
+
+        let err = add_instance(dir.path(), "1.21.4", "Broken", None)
+            .expect_err("should fail on malformed JSON");
+        assert!(matches!(err, UraniumError::Other(_)));
+        Ok(())
+    }
+}

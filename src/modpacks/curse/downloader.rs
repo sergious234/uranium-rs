@@ -7,7 +7,7 @@ use reqwest::Response;
 use crate::common::constants::{CURSE_JSON, TEMP_DIR};
 use crate::common::fs::unzip_temp_pack;
 use crate::config::num_threads;
-use crate::engine::{DownloadState, DownloadableObject, Downloader, FileDownloader};
+use crate::engine::{DownloadableObject, Downloader, FileDownloader, ProgressStatus};
 use crate::error::{Result, UraniumError};
 use crate::modpacks::common::ensure_pack_dirs;
 
@@ -97,7 +97,7 @@ impl<T: FileDownloader> CurseDownloader<T> {
 
     /// This function will call `FileDownloader::progress()` and returns it's
     /// output.
-    pub async fn progress(&mut self) -> Result<DownloadState> {
+    pub async fn progress(&mut self) -> Result<ProgressStatus> {
         self.gen_downloader
             .progress()
             .await

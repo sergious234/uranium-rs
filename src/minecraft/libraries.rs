@@ -6,10 +6,7 @@ use mine_data_structs::minecraft::{Artifact, Library};
 use crate::engine::{DownloadableObject, HashType};
 use crate::error::Result;
 
-// region:    --- Libraries helpers (moved from installer.rs:637-696 +
-// lib_chunks)
-
-pub fn prepare_libraries(
+pub(crate) fn prepare_libraries(
     libs: &[Library],
     minecraft_path: &Path,
 ) -> Result<impl Iterator<Item = DownloadableObject>> {
@@ -71,9 +68,6 @@ pub fn prepare_libraries(
         .chain(natives))
 }
 
-// endregion: --- Libraries helpers
-
-// region:    --- Tests
 
 #[cfg(test)]
 mod tests {
@@ -274,5 +268,3 @@ mod tests {
         );
     }
 }
-
-// endregion: --- Tests

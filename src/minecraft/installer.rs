@@ -1,223 +1,236 @@
-use std::path::{Path, PathBuf};
+use crate::error::UraniumError;
+use crate::minecraft::client::install_client;
+use crate::minecraft::libraries::prepare_libraries;
+use crate::minecraft::runtime::RuntimeDownloader;
+use crate::Result;
+use log::{trace, warn};
+use mine_data_structs::minecraft::Root;
+use std::path::PathBuf;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
-use log::{error, info};
-use mine_data_structs::minecraft::{MinecraftVersions, Root};
+use crate::engine::{Downloader, FileDownloader, ProgressStatus};
+use crate::minecraft::{assets, version};
+use crate::minecraft::steps::InstallCtx;
 
-use super::runtime::RuntimeDownloader;
-use super::{
-    assets::AssetsStep,
-    client::ClientStep,
-    libraries,
-    steps::{InstallCtx, InstallStep},
-    version,
-};
-use crate::config::num_threads;
-use crate::engine::{DownloadState, FileDownloader};
-use crate::error::Result;
-
-// region:    --- Re-exports for backward compat (delegates to version.rs)
-
-pub async fn list_instances() -> Result<MinecraftVersions> {
-    version::list_instances().await
-}
-
-pub async fn get_last_snapshot() -> Result<String> {
-    version::get_last_snapshot().await
-}
-
-pub async fn get_last_release() -> Result<String> {
-    version::get_last_release().await
-}
-
-// endregion: --- Re-exports
-
-/// Indicates the download state of a Minecraft instance.
-#[derive(Debug, Clone)]
-pub enum MinecraftDownloadState {
-    GettingSources,
-    DownloadingVersion,
-    DownloadingAssets,
-    DownloadingLibraries,
-    DownloadingRuntime,
-    CheckingFiles,
+#[derive(Debug, Clone, PartialEq)]
+pub enum InstallState {
+    Initializing,
+    Downloading { percent: f32, completed: usize },
+    Libraries,
+    InstallingRuntime,
     Completed,
+    Failed(String),
 }
 
-/// This struct is responsible for downloading Minecraft and it's libraries.
-/// Facade that orchestrates phase steps via `InstallStep` trait.
-pub struct MinecraftDownloader<T: FileDownloader + Send> {
-    requester: reqwest::Client,
-    dot_minecraft_path: PathBuf,
-    minecraft_instance: Root,
-    download_state: MinecraftDownloadState,
-    downloader: T,
+/// The public handle returned to the library user.
+pub struct Installer {
+    rx: watch::Receiver<InstallState>,
+    handle: JoinHandle<()>,
 }
 
-impl<T: FileDownloader + Send + Sync> MinecraftDownloader<T> {
-    pub async fn init<I: AsRef<Path>>(
-        destination_path: I,
-        minecraft_version: &str,
-    ) -> Result<Self> {
-        MinecraftDownloader::with_downloader(destination_path, minecraft_version, T::new()).await
-    }
+impl Installer {
 
-    pub async fn with_downloader<I: AsRef<Path>>(
-        destination_path: I,
-        minecraft_version: &str,
-        downloader: T,
-    ) -> Result<Self> {
+    pub async fn new(target_dir: PathBuf, version: &str) -> Result<Self> {
         let requester = reqwest::Client::new();
-        let minecraft_instance = version::fetch_root(&requester, minecraft_version).await?;
-        let destination_path = destination_path
-            .as_ref()
-            .to_path_buf();
-        Ok(MinecraftDownloader::new(
-            destination_path,
-            minecraft_instance,
-            downloader,
-            requester,
-        ))
+        let minecraft_instance = version::fetch_root(&requester, version).await?;
+
+        Ok(Self::run(target_dir, minecraft_instance))
     }
 
-    fn new(
-        destination_path: PathBuf,
-        minecraft_instance: Root,
-        downloader: T,
-        requester: reqwest::Client,
-    ) -> Self {
-        MinecraftDownloader {
-            requester,
-            dot_minecraft_path: destination_path,
-            minecraft_instance,
-            download_state: MinecraftDownloadState::GettingSources,
-            downloader,
-        }
+    /// Starts the installation FSM in the background and returns immediately.
+    fn run(target_dir: PathBuf, version: Root) -> Self {
+        let (tx, rx) = watch::channel(InstallState::Initializing);
+
+        let handle = tokio::spawn(async move {
+            Self::run_fsm(tx, target_dir, version).await;
+        });
+
+        Self { rx, handle }
     }
 
-    pub async fn start(&mut self) -> Result<MinecraftDownloadState> {
+    /// Runs the installer until completion returning any error if happened or Ok(())
+    pub async fn complete(mut self) -> Result<()> {
         loop {
-            let state = self.progress().await;
-            match state {
-                Ok(MinecraftDownloadState::Completed) => break,
-                Err(e) => return Err(e),
+            match self.next_state().await {
+                Some(InstallState::Completed) => return Ok(()),
+                Some(InstallState::Failed(e)) => return Err(UraniumError::other(e)),
                 _ => {}
             }
         }
-        Ok(MinecraftDownloadState::Completed)
     }
 
-    pub async fn progress(&mut self) -> Result<MinecraftDownloadState> {
-        match self.download_state {
-            MinecraftDownloadState::GettingSources => {
-                let mut ctx = InstallCtx {
-                    dot_minecraft_path: &self.dot_minecraft_path,
-                    instance: &self.minecraft_instance,
-                    requester: &self.requester,
-                    downloader: &mut self.downloader,
-                };
-                let mut step = AssetsStep;
-                self.download_state = step.run(&mut ctx).await?;
-            }
+    /// Returns the current state of the installation.
+    pub fn progress(&self) -> InstallState {
+        self.rx.borrow().clone()
+    }
 
-            MinecraftDownloadState::DownloadingVersion => {
-                let mut ctx = InstallCtx {
-                    dot_minecraft_path: &self.dot_minecraft_path,
-                    instance: &self.minecraft_instance,
-                    requester: &self.requester,
-                    downloader: &mut self.downloader,
-                };
-                let mut step = ClientStep;
-                self.download_state = step.run(&mut ctx).await?;
-            }
+    /// Wait until an update from the fsm is received
+    pub async fn next_state(&mut self) -> Option<InstallState> {
+        self.rx.changed().await.ok()?;
+        Some(self.rx.borrow().clone())
+    }
 
-            MinecraftDownloadState::DownloadingAssets => {
-                let download_state = self
-                    .downloader
-                    .progress()
-                    .await;
-                match download_state {
-                    Ok(DownloadState::Completed) => {
-                        let libs = libraries::prepare_libraries(
-                            &self
-                                .minecraft_instance
-                                .libraries,
-                            &self.dot_minecraft_path,
-                        )?;
-                        self.downloader
-                            .add_objects(libs);
-                        self.download_state = MinecraftDownloadState::DownloadingLibraries;
-                    }
-                    Err(e) => {
-                        error!("Error downloading assets: {e}");
-                        return Err(e);
-                    }
-                    _ => {}
-                }
-            }
+    /// Aborts the background installation task.
+    pub fn cancel(&self) {
+        self.handle.abort();
+    }
 
-            MinecraftDownloadState::DownloadingLibraries => {
-                let download_state = self
-                    .downloader
-                    .progress()
-                    .await;
-                match download_state {
-                    Ok(DownloadState::Completed) => {
-                        self.download_state = MinecraftDownloadState::DownloadingRuntime;
-                    }
-                    Err(e) => {
-                        error!("Error downloading libraries: {e}");
-                        return Err(e);
-                    }
-                    _ => {}
-                }
-            }
+    async fn run_fsm(tx: watch::Sender<InstallState>, target_dir: PathBuf, version: Root) {
+        // Helper to transition states; stops the FSM if the caller dropped the handle.
+        let transition = |state: InstallState| tx.send(state).is_ok();
 
-            MinecraftDownloadState::DownloadingRuntime => {
-                let runtime_res = RuntimeDownloader::<T>::new(
-                    self.minecraft_instance
-                        .java_version
-                        .component
-                        .to_string(),
-                )
-                .start_with(&mut self.downloader)
-                .await;
-
-                if let Err(err) = runtime_res {
-                    error!("Error downloading runtime: {}", err);
-                    return Err(err);
-                }
-                self.download_state = MinecraftDownloadState::CheckingFiles;
-            }
-
-            MinecraftDownloadState::CheckingFiles => {
-                self.download_state = MinecraftDownloadState::Completed;
-            }
-
-            MinecraftDownloadState::Completed => {
-                info!("Minecraft download complete!");
-            }
+        let mut ctx = InstallCtx {
+            dot_minecraft_path: &target_dir,
+            instance: &version,
+            requester: &reqwest::Client::new(),
+            downloader: &mut Downloader::new(),
         };
 
-        Ok(self.download_state.clone())
+        // Step 1: Assets
+        if !transition(InstallState::Downloading { percent: 0.0, completed: 0 }) {
+            return;
+        }
+        if let Err(e) = Self::download_assets(&tx, &mut ctx).await {
+            let _ = transition(InstallState::Failed(e.to_string()));
+            return;
+        }
+
+        // Step 2: Libs
+        trace!("Libs");
+        if !transition(InstallState::Libraries{}) {
+            return;
+        }
+        if let Err(e) = Self::download_libs(&tx, &mut ctx).await {
+            let _ = transition(InstallState::Failed(e.to_string()));
+            return;
+        }
+
+        // Step 3: Runtime
+        trace!("Runtime");
+        if !transition(InstallState::InstallingRuntime) {
+            return;
+        }
+        if let Err(e) = Self::download_runtime(&tx, &mut ctx).await {
+            let _ = transition(InstallState::Failed(e.to_string()));
+            return;
+        }
+
+        // Terminal State
+        let _ = transition(InstallState::Completed);
     }
 
-    pub fn requests_left(&self) -> usize {
-        self.downloader
-            .requests_left()
+    async fn download_assets(
+        tx: &watch::Sender<InstallState>,
+        ctx: &mut InstallCtx<'_, Downloader>,
+    ) -> Result<()> {
+
+
+        install_client(ctx).await?;
+
+        let resources = assets::get_resources(ctx.requester, ctx.instance).await?;
+
+        assets::create_indexes(
+            ctx.dot_minecraft_path,
+            &ctx.instance.get_index_name(),
+            &resources,
+        )
+        .await?;
+        assets::create_assets_folders(ctx.dot_minecraft_path, resources.objects.values())?;
+
+        let objects = assets::get_assets_objects(ctx.dot_minecraft_path, resources);
+        ctx.downloader
+            .add_objects(objects);
+
+        let downloader = &mut ctx.downloader;
+        loop {
+            match downloader.progress().await {
+                Ok(ProgressStatus::InProgress { completed, failed, .. }) => {
+                    let p = (completed as f32 / downloader.len() as f32) * 100.0;
+
+                    if failed > 0 {
+                        warn!("There are failed jobs")
+                    }
+                    tx.send(InstallState::Downloading {
+                        percent: p,
+                        completed
+                    })
+                    .map_err(|e| {
+                        UraniumError::Other(format!(
+                            "There was an error with tx while downloading assets {e}"
+                        ))
+                    })?;
+                }
+                Ok(ProgressStatus::Finished { .. }) => return Ok(()),
+                Err(e) => {
+                    tx.send(InstallState::Failed(e.to_string()))
+                        .map_err(|e| {
+                            UraniumError::Other(format!(
+                                "There was an error with tx while downloading assets {e}"
+                            ))
+                        })?;
+                    return Err(UraniumError::DownloadError);
+                }
+            }
+        }
     }
 
-    pub fn lib_chunks(&self) -> usize {
-        let n = self
-            .minecraft_instance
-            .libraries
-            .len() as f64;
-        (n / num_threads() as f64).ceil() as usize
+    async fn download_libs(
+        tx: &watch::Sender<InstallState>,
+        ctx: &mut InstallCtx<'_, Downloader>,
+    ) -> Result<()> {
+
+        let minecraft_path = ctx.dot_minecraft_path;
+        let libs = &ctx.instance.libraries;
+
+        let objs = prepare_libraries(libs, minecraft_path)?;
+
+        ctx.downloader
+            .add_objects(objs);
+
+        let downloader = &mut ctx.downloader;
+        loop {
+            match downloader.progress().await {
+                Ok(ProgressStatus::InProgress { completed, .. }) => {
+                    let percent = completed as f32 / downloader.len() as f32 * 100.0;
+                    tx.send(InstallState::Downloading {
+                        percent,
+                        completed
+                    })
+                    .map_err(|e| {
+                        UraniumError::Other(format!(
+                            "There was an error with tx while downloading assets {e}"
+                        ))
+                    })?;
+                }
+                Ok(ProgressStatus::Finished { .. }) => return Ok(()),
+                Err(e) => {
+                    tx.send(InstallState::Failed(e.to_string()))
+                        .map_err(|e| {
+                            UraniumError::Other(format!(
+                                "There was an error with tx while downloading assets {e}"
+                            ))
+                        })?;
+                    return Err(UraniumError::DownloadError);
+                }
+            }
+        }
     }
 
-    pub fn chunks(&self) -> usize {
-        let n = self
-            .downloader
-            .requests_left() as f64;
-        (n / num_threads() as f64).ceil() as usize
+    async fn download_runtime(
+        _tx: &watch::Sender<InstallState>,
+        ctx: &mut InstallCtx<'_, Downloader>,
+    ) -> Result<()> {
+        let runtime_res = RuntimeDownloader::<Downloader>::new(
+            ctx.instance
+                .java_version
+                .component
+                .to_string(),
+        )
+        .start()
+        .await;
+
+        runtime_res?;
+        Ok(())
     }
 }
