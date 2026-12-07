@@ -20,8 +20,8 @@ pub trait FileDownloader {
     /// It returns the current `ProgressStatus`, which represents the state of
     /// the download process.
     ///
-    /// If there are pending `DownloadableObject`s and the number of active tasks
-    /// is less than the maximum allowed threads, this method will make
+    /// If there are pending `DownloadableObject`s and the number of active
+    /// tasks is less than the maximum allowed threads, this method will make
     /// additional requests to fetch data.
     ///
     /// If there are active tasks, it will check their status and handle
@@ -58,8 +58,9 @@ pub trait FileDownloader {
     /// already downloaded files.
     fn requests_left(&self) -> usize;
 
-    /// Return the total number of jobs the downloader has to do. This takes into account the
-    /// finished jobs (either completed or failed jobs) plus queued jobs
+    /// Return the total number of jobs the downloader has to do. This takes
+    /// into account the finished jobs (either completed or failed jobs) plus
+    /// queued jobs
     fn len(&self) -> usize;
 
     /// Adds a single `DownloadableObject` to the downloader's queue.

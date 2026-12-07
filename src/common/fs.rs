@@ -83,7 +83,9 @@ mod tests {
     #[test]
     fn unzip_temp_pack_at_rejects_invalid_zip() -> TestResult<()> {
         let dir = tempfile::tempdir()?;
-        let bad_zip = dir.path().join("not-a-zip.mrpack");
+        let bad_zip = dir
+            .path()
+            .join("not-a-zip.mrpack");
         std::fs::write(&bad_zip, b"plain text, not a zip")?;
         let out_dir = dir.path().join("extracted");
 
@@ -95,7 +97,9 @@ mod tests {
     #[test]
     fn unzip_temp_pack_at_errors_on_missing_zip() -> TestResult<()> {
         let dir = tempfile::tempdir()?;
-        let missing = dir.path().join("missing.mrpack");
+        let missing = dir
+            .path()
+            .join("missing.mrpack");
         let out_dir = dir.path().join("extracted");
 
         let err = unzip_temp_pack_at(&missing, &out_dir).expect_err("should fail on missing file");

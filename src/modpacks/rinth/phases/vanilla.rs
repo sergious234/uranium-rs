@@ -22,13 +22,15 @@ impl VanillaStep {
 
     /// Batches still pending in the vanilla queue (0 before init or done).
     pub(crate) fn requests_left(&self) -> usize {
-        self.vanilla.as_ref().map_or(0, |i| {
-            if i.progress() == InstallState::Completed {
-                0
-            } else {
-                1
-            }
-        })
+        self.vanilla
+            .as_ref()
+            .map_or(0, |i| {
+                if i.progress() == InstallState::Completed {
+                    0
+                } else {
+                    1
+                }
+            })
     }
 }
 

@@ -59,7 +59,10 @@ mod tests {
         };
 
         let mut step = FilesStep;
-        assert_eq!(step.run(&mut ctx).await?, RinthInstallState::DownloadingFiles);
+        assert_eq!(
+            step.run(&mut ctx).await?,
+            RinthInstallState::DownloadingFiles
+        );
         assert_eq!(step.run(&mut ctx).await?, RinthInstallState::Verifying);
         Ok(())
     }
@@ -87,7 +90,10 @@ mod tests {
             .run(&mut ctx)
             .await
             .expect_err("error should propagate");
-        assert!(err.to_string().contains("network down"));
+        assert!(
+            err.to_string()
+                .contains("network down")
+        );
         Ok(())
     }
 }

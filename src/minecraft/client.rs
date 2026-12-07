@@ -60,9 +60,13 @@ async fn download_client<T: FileDownloader + Send + Sync>(
     // truncate-in-place write (empty files never hash-match, so the
     // entry stays queued).
 
-    tokio::fs::File::create(&client_path).await.map_err(|e| {
-        UraniumError::Other(format!("Couldn't create the client file {client_path:?}: {e}"))
-    })?;
+    tokio::fs::File::create(&client_path)
+        .await
+        .map_err(|e| {
+            UraniumError::Other(format!(
+                "Couldn't create the client file {client_path:?}: {e}"
+            ))
+        })?;
 
     #[cfg(target_os = "linux")]
     {
@@ -83,8 +87,8 @@ fn check_instance<T: FileDownloader>(
     if !instance_path.exists() {
         info!("Writing client json!");
         let mut instance_file = std::fs::File::create(instance_path)?;
-        let content = serde_json::to_string(ctx.instance)
-            .map_err(|e| UraniumError::Other(e.to_string()))?;
+        let content =
+            serde_json::to_string(ctx.instance).map_err(|e| UraniumError::Other(e.to_string()))?;
         instance_file.write_all(content.as_bytes())?;
     }
     Ok(())
@@ -144,7 +148,9 @@ mod tests {
 
         install_client(&mut ctx).await?;
 
-        let version_dir = dir.path().join("versions/1.21.4");
+        let version_dir = dir
+            .path()
+            .join("versions/1.21.4");
         let jar_path = version_dir.join("1.21.4.jar");
         let json_path = version_dir.join("1.21.4.json");
 
@@ -157,7 +163,10 @@ mod tests {
 
         #[cfg(target_os = "linux")]
         {
-            let mode = std::fs::metadata(&jar_path)?.permissions().mode() & 0o777;
+            let mode = std::fs::metadata(&jar_path)?
+                .permissions()
+                .mode()
+                & 0o777;
             assert_eq!(mode, EXECUTABLE_MODE);
         }
 
@@ -188,7 +197,9 @@ mod tests {
     #[tokio::test]
     async fn install_client_preserves_existing_version_json() -> TestResult<()> {
         let dir = tempfile::tempdir()?;
-        let version_dir = dir.path().join("versions/1.21.4");
+        let version_dir = dir
+            .path()
+            .join("versions/1.21.4");
         std::fs::create_dir_all(&version_dir)?;
         let json_path = version_dir.join("1.21.4.json");
         std::fs::write(&json_path, r#"{"custom":"keep-me"}"#)?;
@@ -214,7 +225,10 @@ mod tests {
 
         install_client(&mut ctx).await?;
 
-        assert_eq!(std::fs::read_to_string(&json_path)?, r#"{"custom":"keep-me"}"#);
+        assert_eq!(
+            std::fs::read_to_string(&json_path)?,
+            r#"{"custom":"keep-me"}"#
+        );
         Ok(())
     }
 

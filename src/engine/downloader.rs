@@ -20,8 +20,13 @@ struct DownloadJob {
 #[derive(Debug)]
 enum WorkerEvent {
     #[allow(unused)]
-    Completed { id: usize },
-    Failed { id: usize, error: String },
+    Completed {
+        id: usize,
+    },
+    Failed {
+        id: usize,
+        error: String,
+    },
 }
 
 pub struct Downloader {
@@ -73,7 +78,8 @@ impl Downloader {
                     error: e,
                 },
             };
-            // Ignore send error if Downloader was dropped (implicit cancellation)
+            // Ignore send error if Downloader was dropped (implicit
+            // cancellation)
             let _ = tx.send(event);
         });
     }
@@ -100,7 +106,8 @@ async fn download_file(client: &reqwest::Client, job: &DownloadJob) -> Result<()
         .and_then(|r| r.error_for_status())
         .map_err(|e| format!("Error with job {} request: {}", job.url, e))?;
 
-    // Write to a .part file first so partial downloads never corrupt final targets
+    // Write to a .part file first so partial downloads never corrupt final
+    // targets
     let part_path = job
         .dest
         .with_extension("part");
@@ -253,7 +260,11 @@ mod tests {
         assert_eq!(dl.len(), 3);
         assert_eq!(dl.requests_left(), 3);
 
-        let ids: HashSet<usize> = dl.queue.iter().map(|j| j.id).collect();
+        let ids: HashSet<usize> = dl
+            .queue
+            .iter()
+            .map(|j| j.id)
+            .collect();
         assert_eq!(ids.len(), 3, "each queued job should have a unique id");
     }
 
@@ -289,14 +300,19 @@ mod tests {
     #[test]
     fn len_and_requests_left_account_for_active_jobs() {
         let mut dl = Downloader::new();
-        dl.add_objects([sample_obj("a.jar"), sample_obj("b.jar"), sample_obj("c.jar")]);
+        dl.add_objects([
+            sample_obj("a.jar"),
+            sample_obj("b.jar"),
+            sample_obj("c.jar"),
+        ]);
 
         // Simulate 2 jobs popped from the queue and currently in-flight.
         let _ = dl.queue.pop_front();
         let _ = dl.queue.pop_front();
         dl.active_jobs = 2;
 
-        // Total jobs should stay 3 (1 queued + 2 active), and 3 jobs are still unfinished.
+        // Total jobs should stay 3 (1 queued + 2 active), and 3 jobs are still
+        // unfinished.
         assert_eq!(dl.len(), 3, "len() should include active in-flight jobs");
         assert_eq!(
             dl.requests_left(),
@@ -309,13 +325,23 @@ mod tests {
     fn add_object_assigns_unique_ids_while_jobs_are_active_or_failed() {
         let mut dl = Downloader::new();
         dl.add_objects([sample_obj("a.jar"), sample_obj("b.jar")]);
-        let first = dl.queue.pop_front().expect("first job");
-        let second = dl.queue.pop_front().expect("second job");
+        let first = dl
+            .queue
+            .pop_front()
+            .expect("first job");
+        let second = dl
+            .queue
+            .pop_front()
+            .expect("second job");
         dl.active_jobs = 1; // `first` is still in-flight
-        dl.failed_jobs.push((second.id, "timeout".into())); // `second` failed
+        dl.failed_jobs
+            .push((second.id, "timeout".into())); // `second` failed
 
         dl.add_object(sample_obj("c.jar"));
-        let third = dl.queue.pop_front().expect("third job");
+        let third = dl
+            .queue
+            .pop_front()
+            .expect("third job");
 
         assert_ne!(
             third.id, first.id,
@@ -331,11 +357,13 @@ mod tests {
     async fn progress_drains_worker_events_and_finishes_with_failures() -> TestResult<()> {
         let mut dl = Downloader::new();
         dl.active_jobs = 2;
-        dl.event_tx.send(WorkerEvent::Completed { id: 0 })?;
-        dl.event_tx.send(WorkerEvent::Failed {
-            id: 1,
-            error: "boom".into(),
-        })?;
+        dl.event_tx
+            .send(WorkerEvent::Completed { id: 0 })?;
+        dl.event_tx
+            .send(WorkerEvent::Failed {
+                id: 1,
+                error: "boom".into(),
+            })?;
 
         let status = dl.progress().await?;
         match status {

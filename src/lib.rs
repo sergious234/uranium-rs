@@ -59,7 +59,7 @@ use std::path::Path;
 use config::NTHREADS;
 use error::Result;
 pub use mine_data_structs;
-use minecraft::installer:: Installer as MD;
+use minecraft::installer::Installer as MD;
 
 /// # Easy to go function
 ///
@@ -69,7 +69,13 @@ use minecraft::installer:: Installer as MD;
 /// This function will return an `Err(UraniumError)` in case the
 /// `MinecraftDownloader` has an error during the download.
 pub async fn download_minecraft<I: AsRef<Path>>(instance: &str, destination_path: I) -> Result<()> {
-    let minecraft_downloader = MD::new(destination_path.as_ref().into(), instance).await?;
+    let minecraft_downloader = MD::new(
+        destination_path
+            .as_ref()
+            .into(),
+        instance,
+    )
+    .await?;
     minecraft_downloader
         .complete()
         .await?;
@@ -97,13 +103,10 @@ pub fn threads() -> usize {
     crate::config::num_threads()
 }
 
-
-
 pub use engine::{DownloadState, DownloadableObject, HashType};
 pub use modpacks::curse::curse_pack_download;
 pub use modpacks::rinth::updater::update_modpack;
 pub use modpacks::rinth::{make_modpack, rinth_pack_download};
-
 
 #[cfg(test)]
 pub(crate) mod test_support;

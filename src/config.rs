@@ -17,7 +17,9 @@ impl Default for DownloaderConfig {
 
 impl DownloaderConfig {
     pub fn new(max_concurrent: usize) -> Self {
-        Self { max_concurrent: max_concurrent.max(1) }
+        Self {
+            max_concurrent: max_concurrent.max(1),
+        }
     }
 
     #[must_use]
@@ -31,7 +33,6 @@ impl DownloaderConfig {
         self.max_concurrent
     }
 }
-
 
 /// In case `NTHREADS` can't be read this value is returned.
 pub const DEFAULT_NTHREADS: usize = 8;
@@ -70,7 +71,11 @@ mod tests {
     fn downloader_config_with_max_concurrent_clamps_zero_to_one() {
         let cfg = DownloaderConfig::default().with_max_concurrent(0);
         assert_eq!(cfg.max_concurrent(), 1);
-        assert_eq!(cfg.with_max_concurrent(16).max_concurrent(), 16);
+        assert_eq!(
+            cfg.with_max_concurrent(16)
+                .max_concurrent(),
+            16
+        );
     }
 
     #[test]

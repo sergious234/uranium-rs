@@ -171,7 +171,7 @@ impl InstallationVerifier {
                     Ok(false) => {
                         error!("Wrong hash for {lib_path:?}, {hash}");
                         Some(lib)
-                    },
+                    }
                     Err(e) => {
                         error!("There was an error verifying {lib_path:?}: {e}");
                         Some(lib)

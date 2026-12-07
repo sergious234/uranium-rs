@@ -65,7 +65,9 @@ mod tests {
     #[test]
     fn rinth_hash_errors_on_missing_file() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let missing = dir.path().join("does-not-exist.jar");
+        let missing = dir
+            .path()
+            .join("does-not-exist.jar");
         assert!(rinth_hash(&missing).is_err());
     }
 }

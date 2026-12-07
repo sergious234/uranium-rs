@@ -54,9 +54,7 @@ pub(crate) fn copy_overrides(tmp: Option<&Path>, dest: &Path, side: Side) -> Res
             let rel = path
                 .strip_prefix(&src)
                 .map_err(|_| {
-                    crate::error::UraniumError::Other(
-                        "override file outside pack dir".to_string(),
-                    )
+                    crate::error::UraniumError::Other("override file outside pack dir".to_string())
                 })?;
             if rel.as_os_str().is_empty() {
                 continue;

@@ -76,7 +76,12 @@ mod tests {
             requester: &requester,
         };
 
-        assert_eq!(VerifyStep.run(&mut ctx).await?, RinthInstallState::Completed);
+        assert_eq!(
+            VerifyStep
+                .run(&mut ctx)
+                .await?,
+            RinthInstallState::Completed
+        );
         Ok(())
     }
 
@@ -134,7 +139,12 @@ mod tests {
             requester: &requester,
         };
 
-        assert_eq!(VerifyStep.run(&mut ctx).await?, RinthInstallState::Completed);
+        assert_eq!(
+            VerifyStep
+                .run(&mut ctx)
+                .await?,
+            RinthInstallState::Completed
+        );
         Ok(())
     }
 }

@@ -27,7 +27,7 @@ use crate::common::constants::{RINTH_JSON, TEMP_DIR};
 use crate::common::fs::unzip_temp_pack_at;
 use crate::config::num_threads;
 use crate::engine::{DownloadableObject, FileDownloader};
-use crate::error::{Result, UraniumError, IoContext};
+use crate::error::{IoContext, Result, UraniumError};
 use crate::modpacks::common::{PackSource, ensure_pack_dirs};
 
 /// Observable install phase for progress reporting (e.g. a REST API).
@@ -129,7 +129,7 @@ impl<T: FileDownloader> RinthInstaller<T> {
     /// # Example
     ///
     /// ```rust no_run
-    /// use uranium_rs::engine::Downloader;
+    /// use uranium_rs::engine::{Downloader, FileDownloader};
     /// use uranium_rs::modpacks::rinth::RinthInstaller;
     /// # async fn run() -> uranium_rs::error::Result<()> {
     /// let mut dl = RinthInstaller::<Downloader>::new("pack.mrpack", "/home/user/.minecraft")?;
@@ -149,7 +149,7 @@ impl<T: FileDownloader> RinthInstaller<T> {
     /// # Example
     ///
     /// ```rust no_run
-    /// use uranium_rs::engine::Downloader;
+    /// use uranium_rs::engine::{Downloader, FileDownloader};
     /// use uranium_rs::modpacks::rinth::{RinthInstaller, Side};
     /// # async fn run() -> uranium_rs::error::Result<()> {
     /// let mut dl = RinthInstaller::<Downloader>::with_side("pack.mrpack", "/srv/mc", Side::Server)?;
@@ -176,7 +176,7 @@ impl<T: FileDownloader> RinthInstaller<T> {
     ///
     /// ```rust no_run
     /// use uranium_rs::config::DownloaderConfig;
-    /// use uranium_rs::engine::Downloader;
+    /// use uranium_rs::engine::{Downloader, FileDownloader};
     /// use uranium_rs::modpacks::rinth::{RinthInstaller, Side};
     /// # async fn run() -> uranium_rs::error::Result<()> {
     /// let downloader = Downloader::from_config(DownloaderConfig::new(16));
@@ -214,7 +214,7 @@ impl<T: FileDownloader> RinthInstaller<T> {
     ///
     /// ```rust no_run
     /// use std::path::PathBuf;
-    /// use uranium_rs::engine::Downloader;
+    /// use uranium_rs::engine::{Downloader, FileDownloader};
     /// use uranium_rs::modpacks::rinth::{RinthInstaller, RinthModpack, Side};
     /// # fn run() -> uranium_rs::error::Result<()> {
     /// let manifest = RinthModpack::default();
@@ -355,7 +355,7 @@ impl<T: FileDownloader> RinthInstaller<T> {
     /// # Example
     ///
     /// ```rust no_run
-    /// use uranium_rs::engine::Downloader;
+    /// use uranium_rs::engine::{Downloader, FileDownloader};
     /// use uranium_rs::modpacks::rinth::RinthInstaller;
     /// # async fn run() -> uranium_rs::error::Result<()> {
     /// let mut dl = RinthInstaller::<Downloader>::new("pack.mrpack", "/tmp/.minecraft")?;
@@ -387,7 +387,7 @@ impl<T: FileDownloader> RinthInstaller<T> {
     /// # Example
     ///
     /// ```rust no_run
-    /// use uranium_rs::engine::Downloader;
+    /// use uranium_rs::engine::{Downloader, FileDownloader};
     /// use uranium_rs::modpacks::rinth::{RinthInstaller, RinthInstallState};
     /// # async fn run() -> uranium_rs::error::Result<()> {
     /// let mut dl = RinthInstaller::<Downloader>::new("pack.mrpack", "/tmp/.minecraft")?;
@@ -749,8 +749,16 @@ mod tests {
                 RinthInstallState::Completed,
             ]
         );
-        assert!(dest.path().join("mods/a.jar").exists());
-        assert!(dest.path().join("mods/b.jar").exists());
+        assert!(
+            dest.path()
+                .join("mods/a.jar")
+                .exists()
+        );
+        assert!(
+            dest.path()
+                .join("mods/b.jar")
+                .exists()
+        );
         assert!(installer.finished());
         Ok(())
     }
@@ -764,7 +772,8 @@ mod tests {
             vec![file("mods/a.jar", vec!["https://example.com/a.jar".into()])],
         );
 
-        // FakeDownloader without `.writing_files()` simulates files never landing on disk.
+        // FakeDownloader without `.writing_files()` simulates files never
+        // landing on disk.
         let mut installer = RinthInstaller::from_pack(
             manifest,
             dest.path(),
@@ -783,7 +792,9 @@ mod tests {
     #[tokio::test]
     async fn cleans_up_temp_dir_on_completion_and_copies_overrides() -> TestResult<()> {
         let work = tempfile::tempdir()?;
-        let zip_path = work.path().join("pack.mrpack");
+        let zip_path = work
+            .path()
+            .join("pack.mrpack");
         let tmp_dir = work.path().join("scratch");
         let dest = work.path().join("instance");
         std::fs::create_dir_all(&dest)?;
@@ -827,7 +838,9 @@ mod tests {
     #[tokio::test]
     async fn cleans_up_temp_dir_on_error() -> TestResult<()> {
         let work = tempfile::tempdir()?;
-        let zip_path = work.path().join("pack.mrpack");
+        let zip_path = work
+            .path()
+            .join("pack.mrpack");
         let tmp_dir = work.path().join("scratch");
         let dest = work.path().join("instance");
         std::fs::create_dir_all(&dest)?;
@@ -853,7 +866,10 @@ mod tests {
             .start()
             .await
             .expect_err("failing downloader should fail install");
-        assert!(err.to_string().contains("download failed"));
+        assert!(
+            err.to_string()
+                .contains("download failed")
+        );
         assert!(!tmp_dir.exists(), "temp dir should be cleaned up on error");
         Ok(())
     }
@@ -886,9 +902,17 @@ mod tests {
             crate::test_support::FakeDownloader::new(),
             Side::Client,
         );
-        assert_eq!(client_installer.downloader.objects.len(), 1);
+        assert_eq!(
+            client_installer
+                .downloader
+                .objects
+                .len(),
+            1
+        );
         assert!(
-            client_installer.downloader.objects[0]
+            client_installer
+                .downloader
+                .objects[0]
                 .path
                 .ends_with("mods/client.jar")
         );
@@ -899,9 +923,17 @@ mod tests {
             crate::test_support::FakeDownloader::new(),
             Side::Server,
         );
-        assert_eq!(server_installer.downloader.objects.len(), 1);
+        assert_eq!(
+            server_installer
+                .downloader
+                .objects
+                .len(),
+            1
+        );
         assert!(
-            server_installer.downloader.objects[0]
+            server_installer
+                .downloader
+                .objects[0]
                 .path
                 .ends_with("mods/server.jar")
         );

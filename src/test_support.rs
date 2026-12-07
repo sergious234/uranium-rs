@@ -88,7 +88,9 @@ impl FileDownloader for FakeDownloader {
     }
 
     fn requests_left(&self) -> usize {
-        self.objects.len().saturating_sub(self.cursor)
+        self.objects
+            .len()
+            .saturating_sub(self.cursor)
     }
 
     fn len(&self) -> usize {

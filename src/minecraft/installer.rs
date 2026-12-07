@@ -1,17 +1,18 @@
+use std::path::PathBuf;
+
+use log::{trace, warn};
+use mine_data_structs::minecraft::Root;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+
+use crate::Result;
+use crate::engine::{Downloader, FileDownloader, ProgressStatus};
 use crate::error::UraniumError;
 use crate::minecraft::client::install_client;
 use crate::minecraft::libraries::prepare_libraries;
 use crate::minecraft::runtime::RuntimeDownloader;
-use crate::Result;
-use log::{trace, warn};
-use mine_data_structs::minecraft::Root;
-use std::path::PathBuf;
-use tokio::sync::watch;
-use tokio::task::JoinHandle;
-
-use crate::engine::{Downloader, FileDownloader, ProgressStatus};
-use crate::minecraft::{assets, version};
 use crate::minecraft::steps::InstallCtx;
+use crate::minecraft::{assets, version};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum InstallState {
@@ -30,7 +31,6 @@ pub struct Installer {
 }
 
 impl Installer {
-
     pub async fn new(target_dir: PathBuf, version: &str) -> Result<Self> {
         let requester = reqwest::Client::new();
         let minecraft_instance = version::fetch_root(&requester, version).await?;
@@ -49,7 +49,8 @@ impl Installer {
         Self { rx, handle }
     }
 
-    /// Runs the installer until completion returning any error if happened or Ok(())
+    /// Runs the installer until completion returning any error if happened or
+    /// Ok(())
     pub async fn complete(mut self) -> Result<()> {
         loop {
             match self.next_state().await {
@@ -77,7 +78,8 @@ impl Installer {
     }
 
     async fn run_fsm(tx: watch::Sender<InstallState>, target_dir: PathBuf, version: Root) {
-        // Helper to transition states; stops the FSM if the caller dropped the handle.
+        // Helper to transition states; stops the FSM if the caller dropped the
+        // handle.
         let transition = |state: InstallState| tx.send(state).is_ok();
 
         let mut ctx = InstallCtx {
@@ -88,7 +90,10 @@ impl Installer {
         };
 
         // Step 1: Assets
-        if !transition(InstallState::Downloading { percent: 0.0, completed: 0 }) {
+        if !transition(InstallState::Downloading {
+            percent: 0.0,
+            completed: 0,
+        }) {
             return;
         }
         if let Err(e) = Self::download_assets(&tx, &mut ctx).await {
@@ -98,7 +103,7 @@ impl Installer {
 
         // Step 2: Libs
         trace!("Libs");
-        if !transition(InstallState::Libraries{}) {
+        if !transition(InstallState::Libraries {}) {
             return;
         }
         if let Err(e) = Self::download_libs(&tx, &mut ctx).await {
@@ -124,8 +129,6 @@ impl Installer {
         tx: &watch::Sender<InstallState>,
         ctx: &mut InstallCtx<'_, Downloader>,
     ) -> Result<()> {
-
-
         install_client(ctx).await?;
 
         let resources = assets::get_resources(ctx.requester, ctx.instance).await?;
@@ -145,7 +148,9 @@ impl Installer {
         let downloader = &mut ctx.downloader;
         loop {
             match downloader.progress().await {
-                Ok(ProgressStatus::InProgress { completed, failed, .. }) => {
+                Ok(ProgressStatus::InProgress {
+                    completed, failed, ..
+                }) => {
                     let p = (completed as f32 / downloader.len() as f32) * 100.0;
 
                     if failed > 0 {
@@ -153,7 +158,7 @@ impl Installer {
                     }
                     tx.send(InstallState::Downloading {
                         percent: p,
-                        completed
+                        completed,
                     })
                     .map_err(|e| {
                         UraniumError::Other(format!(
@@ -179,7 +184,6 @@ impl Installer {
         tx: &watch::Sender<InstallState>,
         ctx: &mut InstallCtx<'_, Downloader>,
     ) -> Result<()> {
-
         let minecraft_path = ctx.dot_minecraft_path;
         let libs = &ctx.instance.libraries;
 
@@ -193,15 +197,12 @@ impl Installer {
             match downloader.progress().await {
                 Ok(ProgressStatus::InProgress { completed, .. }) => {
                     let percent = completed as f32 / downloader.len() as f32 * 100.0;
-                    tx.send(InstallState::Downloading {
-                        percent,
-                        completed
-                    })
-                    .map_err(|e| {
-                        UraniumError::Other(format!(
-                            "There was an error with tx while downloading assets {e}"
-                        ))
-                    })?;
+                    tx.send(InstallState::Downloading { percent, completed })
+                        .map_err(|e| {
+                            UraniumError::Other(format!(
+                                "There was an error with tx while downloading assets {e}"
+                            ))
+                        })?;
                 }
                 Ok(ProgressStatus::Finished { .. }) => return Ok(()),
                 Err(e) => {

@@ -49,7 +49,7 @@ pub(crate) trait IoContext<T> {
     ///
     /// # Examples
     ///
-    /// ```no_run
+    /// ```ignore
     /// use std::path::Path;
     /// use crate::error::{IoContext, UraniumError};
     ///
@@ -65,7 +65,6 @@ pub(crate) trait IoContext<T> {
         F: FnOnce() -> S,
         S: Into<String>;
 }
-
 
 impl<T> IoContext<T> for std::io::Result<T> {
     fn io_context<F, S>(self, f: F) -> Result<T>

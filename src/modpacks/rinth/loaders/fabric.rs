@@ -22,7 +22,7 @@ const FABRIC_META: &str = "https://meta.fabricmc.net";
 /// # Example
 ///
 /// ```rust no_run
-/// use uranium_rs::engine::Downloader;
+/// use uranium_rs::engine::{Downloader, FileDownloader};
 /// use uranium_rs::modpacks::rinth::{FabricStep, LoaderCtx, LoaderInstallStep};
 /// # async fn run() -> uranium_rs::error::Result<()> {
 /// # let tmp = tempfile::tempdir()?;

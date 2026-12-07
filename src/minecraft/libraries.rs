@@ -68,7 +68,6 @@ pub(crate) fn prepare_libraries(
         .chain(natives))
 }
 
-
 #[cfg(test)]
 mod tests {
     use std::collections::HashMap;

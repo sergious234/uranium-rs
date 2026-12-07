@@ -133,8 +133,8 @@ impl LegacyDownloader {
         }
     }
 
-    /// Creates a new `LegacyDownloader` using the global thread limit (deprecated).
-    /// Prefer `from_config`.
+    /// Creates a new `LegacyDownloader` using the global thread limit
+    /// (deprecated). Prefer `from_config`.
     pub fn with_global_threads() -> Self {
         Self::from_config(DownloaderConfig::new(num_threads()))
     }
@@ -394,8 +394,8 @@ mod tests {
     }
 
     #[test]
-    fn verify_file_hash_none_for_existing_file_without_hash()
-    -> crate::test_support::TestResult<()> {
+    fn verify_file_hash_none_for_existing_file_without_hash() -> crate::test_support::TestResult<()>
+    {
         let dir = tempfile::tempdir()?;
         let path = dir.path().join("nohash.bin");
         std::fs::write(&path, b"some-data")?;
@@ -422,7 +422,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn downloader_progress_on_empty_returns_finished() -> crate::test_support::TestResult<()> {
+    async fn downloader_progress_on_empty_returns_finished() -> crate::test_support::TestResult<()>
+    {
         let mut dl = LegacyDownloader::from_config(DownloaderConfig::new(2));
         let status = dl.progress().await?;
         assert!(matches!(
@@ -454,7 +455,9 @@ mod tests {
             DownloadableObject::new(
                 "https://example.com/missing.jar",
                 &missing_path,
-                Some(HashType::Sha1("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into())),
+                Some(HashType::Sha1(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                )),
             ),
         ]);
 

@@ -21,7 +21,7 @@ const QUILT_META: &str = "https://meta.quiltmc.org";
 /// # Example
 ///
 /// ```rust no_run
-/// use uranium_rs::engine::Downloader;
+/// use uranium_rs::engine::{Downloader, FileDownloader};
 /// use uranium_rs::modpacks::rinth::{LoaderCtx, LoaderInstallStep, QuiltStep};
 /// # async fn run() -> uranium_rs::error::Result<()> {
 /// # let tmp = tempfile::tempdir()?;

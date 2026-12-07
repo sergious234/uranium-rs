@@ -45,7 +45,10 @@ mod tests {
             .install(&mut ctx)
             .await
             .expect_err("neoforge stub should return unsupported error");
-        assert!(err.to_string().contains("not supported yet"));
+        assert!(
+            err.to_string()
+                .contains("not supported yet")
+        );
         assert_eq!(NeoForgeStep.loader(), LoaderKind::NeoForge);
         Ok(())
     }
