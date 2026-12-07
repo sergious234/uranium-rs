@@ -13,15 +13,13 @@ exclude = ["tests/data/*"]
 
 [dependencies]
 # serde = { version = "1.0.183", features = ["derive"] }
-reqwest = { version = "0.12.22", features = ["json", "stream"] }
+reqwest = { version = "0.12.22", features = ["json", "stream", "http2"] }
 tokio = { version = "1.46.1", features = ["rt-multi-thread", "macros"] }
 futures-util = "0.3.31"
 mine_data_structs = {version="1.0.12", features = ["serde"]}
 sha1 = "0.10.5"
 zip = {version="2.1.5", features=["deflate"]}
-chrono = "0.4.38"
 thiserror = "1.0.40"
-simplelog = "0.12.1"
 log = { version = "0.4.19", features = ["std"] }
 rayon = "1.10.0"
 dirs = "5.0.1"
@@ -36,6 +34,7 @@ integration-tests = []
 
 [dev-dependencies]
 criterion = { version = "0.5", features = ["async_tokio"] }
+simplelog = { version = "0.12.2", features = ["test"] }
 tempfile = "3"
 
 [[test]]
