@@ -5,8 +5,6 @@
 //! `/profile/json` endpoints; Forge/NeoForge are stubbed (installer
 //! processors need a JVM at install time — a different problem class).
 
-// region:    --- Modules
-
 mod fabric;
 mod forge;
 mod neoforge;
@@ -23,10 +21,6 @@ pub use quilt::QuiltStep;
 
 use crate::engine::FileDownloader;
 use crate::error::Result;
-
-// endregion: --- Modules
-
-// region:    --- Install seam
 
 /// Borrowed data for a loader install.
 pub struct LoaderCtx<'a, T: FileDownloader> {
@@ -46,5 +40,3 @@ pub trait LoaderInstallStep {
     fn loader(&self) -> LoaderKind;
     async fn install<T: FileDownloader>(&mut self, ctx: &mut LoaderCtx<'_, T>) -> Result<String>;
 }
-
-// endregion: --- Install seam

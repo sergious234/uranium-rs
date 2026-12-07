@@ -25,8 +25,6 @@ impl LoaderInstallStep for ForgeStep {
     }
 }
 
-// region:    --- Tests
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -59,5 +57,3 @@ mod tests {
         Ok(())
     }
 }
-
-// endregion: --- Tests

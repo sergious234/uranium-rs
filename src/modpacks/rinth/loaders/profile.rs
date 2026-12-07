@@ -17,8 +17,6 @@ use crate::engine::{DownloadableObject, FileDownloader};
 use crate::error::{Result, UraniumError};
 use crate::minecraft::libraries::prepare_libraries;
 
-// region:    --- Vendor shape
-
 /// One vendor library entry (`group:artifact:version` + repo base URL).
 #[derive(Debug, Deserialize)]
 pub(crate) struct MavenLib {
@@ -46,10 +44,6 @@ pub(crate) struct MavenTarget {
     pub url_path: String,
     pub file_path: PathBuf,
 }
-
-// endregion: --- Vendor shape
-
-// region:    --- Pipeline
 
 /// Fetches, converts, queues and writes a loader profile (internal).
 #[doc(hidden)]
@@ -196,10 +190,6 @@ fn repo_url(base: &str) -> String {
     }
 }
 
-// endregion: --- Pipeline
-
-// region:    --- Tests
-
 #[cfg(test)]
 mod tests {
     use std::path::Path;
@@ -281,5 +271,3 @@ mod tests {
         assert_eq!(repo_url("https://x"), "https://x/");
     }
 }
-
-// endregion: --- Tests

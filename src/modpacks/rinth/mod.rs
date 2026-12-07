@@ -35,8 +35,6 @@
 //! # Ok(()) }
 //! ```
 
-// region:    --- Modules
-
 mod installer;
 pub mod loaders;
 pub mod maker;
@@ -77,5 +75,3 @@ pub async fn make_modpack<I: AsRef<Path>, J: AsRef<Path>>(
         }
     }
 }
-
-// endregion: --- Modules
