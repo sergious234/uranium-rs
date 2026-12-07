@@ -1,619 +1,351 @@
-use std::collections::HashMap;
-use std::fs::create_dir_all;
-use std::io::Read;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::time::Duration;
 
-use futures_util::StreamExt;
-use futures_util::future::join_all;
-use futures_util::stream::FuturesUnordered;
-use log::{error, info};
-use mine_data_structs::minecraft::{AssetIndex, Library, ObjectData};
-use rayon::iter::{ParallelBridge, ParallelIterator};
-use reqwest::Response;
-use sha1::Digest;
+use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore};
-use tokio::task::JoinHandle;
+use tokio::sync::mpsc;
 
-use crate::common::hash::bytes_to_hex;
-use crate::config::{DownloaderConfig, num_threads};
-use crate::error::{Result, UraniumError};
+use super::{DownloadableObject, FileDownloader, HashType, ProgressStatus};
+use crate::config::{DEFAULT_NTHREADS, DownloaderConfig, NTHREADS};
 
-const BUFFER_SIZER: usize = 1024 * 512;
-const MAX_RETRIES: u8 = 3;
-const DEFAULT_CHUNK_SIZE: usize = 32;
-
-/// A trait for asynchronous file downloading.
-///
-/// This trait provides a generic interface that allows different downloader
-/// implementations to be used interchangeably. This promotes a flexible and
-/// modular design.
-#[allow(async_fn_in_trait)]
-pub trait FileDownloader {
-    /// Builds a new struct.
-    fn new() -> Self;
-
-    /// This method is responsible for managing the progress of downloads and
-    /// tasks in the Uranium library.
-    ///
-    /// It returns the current `DownloadState`, which represents the state of
-    /// the download process.
-    ///
-    /// If there are pending `DownlodableObject` and the number of active tasks
-    /// is less than the maximum allowed threads, this method will make
-    /// additional requests to fetch data.
-    ///
-    /// If there are active tasks, it will check their status and handle
-    /// completed tasks accordingly.
-    ///
-    /// # Errors
-    ///
-    /// This method can return an error of type `UraniumError` in the following
-    /// cases:
-    ///
-    /// - If there is an error while making requests or processing tasks.
-    ///
-    /// # Returns
-    ///
-    /// This method returns a `Result<DownloadState, UraniumError>`, where
-    /// `DownloadState` represents the current state of the download process,
-    /// and `UraniumError` is the error type that occurs in case of failure.
-    async fn progress(&mut self) -> Result<DownloadState>;
-
-    /// Calls `Self::progress()` repeatedly until `DownloadState::Completed`.
-    async fn start(&mut self) -> Result<()> {
-        loop {
-            match self.progress().await {
-                Err(e) => return Err(e),
-                Ok(DownloadState::Completed) => return Ok(()),
-                Ok(_) => {}
-            }
-        }
-    }
-
-    /// Return how many requests are left.
-    ///
-    /// This method is important when it comes to know the % of the
-    /// already downloaded files.
-    fn requests_left(&self) -> usize;
-
-    /// Return how many requests the downloader has.
-    fn len(&self) -> usize;
-
-    /// Adds a single `DownloadableObject` to the downloader's queue.
-    ///
-    /// This method allows you to dynamically add new download tasks to an
-    /// existing downloader instance. The object will be queued for download
-    /// and processed according to the downloader's scheduling logic.
-    fn add_object(&mut self, obj: DownloadableObject);
-
-    /// Adds multiple `DownloadableObject`s to the downloader's queue.
-    ///
-    /// This is a convenience method that accepts any iterator of
-    /// `DownloadableObject`s and adds them all to the download queue.
-    /// Internally, it calls `add_object` for each item in the iterator.
-    fn add_objects<T>(&mut self, objs: T)
-    where
-        T: IntoIterator<Item = DownloadableObject>,
-    {
-        objs.into_iter()
-            .for_each(|f| self.add_object(f));
-    }
-
-    /// Returns `true` if the downloader has no downloadable objects.
-    fn is_empty(&self) -> bool {
-        self.len() == 0
-    }
-}
-
-/// Indicates the state of the downloader
-#[derive(Debug)]
-pub enum DownloadState {
-    MakingRequests,
-    Downloading,
-    Completed,
-}
-
-// TODO! : Add Sha5
-/// Indicates which hash the file uses for verification.
-#[derive(Debug, Clone)]
-pub enum HashType {
-    Sha1(String),
-}
-
-/// Simple struct with the necessary data to download a file
-///
-/// Fields:
-/// - url : http://somerandomurl.com
-/// - name: my_filename.whatever
-/// - path: /path/to/something/mods
-///
-/// The join between path and name MUST result in the final path e.g:
-///
-/// `name`: MyMinecraftMod.jar <br>
-/// `path`: /home/sergio/.minecraft/Fabric1.18/mods/
-#[derive(Debug, Clone)]
-pub struct DownloadableObject {
+struct DownloadJob {
+    pub id: usize,
     pub url: String,
-    pub path: PathBuf,
-    pub hash: Option<HashType>,
+    pub dest: PathBuf,
+    #[allow(unused)]
+    pub expected_bytes: Option<HashType>,
 }
 
-impl DownloadableObject {
-    pub fn new(url: &str, path: &Path, hash: Option<HashType>) -> Self {
-        Self {
-            url: url.to_owned(),
-            path: path.to_owned(),
-            hash,
-        }
-    }
-
-    pub fn name(&self) -> Option<&str> {
-        self.path
-            .file_name()
-            .and_then(|f| f.to_str())
-    }
+#[derive(Debug)]
+enum WorkerEvent {
+    #[allow(unused)]
+    Completed { id: usize },
+    Failed { id: usize, error: String },
 }
 
-impl std::convert::From<&Library> for DownloadableObject {
-    fn from(value: &Library) -> Self {
-        let d = value
-            .downloads
-            .as_ref()
-                .expect("Library must have downloads to convert to DownloadableObject\nYou shouldn't be here traveller");
-
-        Self {
-            url: d.artifact.url.clone(),
-            hash: Some(HashType::Sha1(d.artifact.sha1.clone())),
-            path: d.artifact.path.clone(),
-        }
-    }
-}
-
-impl std::convert::From<&ObjectData> for DownloadableObject {
-    fn from(obj: &ObjectData) -> Self {
-        Self {
-            url: obj.get_link(),
-            hash: Some(HashType::Sha1(obj.hash.clone())),
-            path: obj.get_path(),
-        }
-    }
-}
-
-impl std::convert::From<&AssetIndex> for DownloadableObject {
-    fn from(value: &AssetIndex) -> Self {
-        let (url, path, hash) = (value.url.clone(), value.id.clone(), value.sha1.clone());
-        Self {
-            url,
-            hash: Some(HashType::Sha1(hash)),
-            path: path.into(),
-        }
-    }
-}
-
-/// A concrete implementation of `FileDownloader` that
-/// manages a pool of download tasks, ensuring that a limited number of
-/// requests are active at any given time.
 pub struct Downloader {
-    // Queue of files to download. `cursor` divides dispatched vs. pending.
-    files: Vec<DownloadableObject>,
-    requester: reqwest::Client,
-    // Index of the first not-yet-dispatched file in `files`.
-    cursor: usize,
-    // Semaphore limiting concurrent download tasks to `num_threads()`.
-    s: Arc<Semaphore>,
-    // In-flight download tasks.
-    tasks: FuturesUnordered<JoinHandle<Result<()>>>,
-    // Retry count per URL — entries > `MAX_RETRIES` are silently dropped.
-    retries: HashMap<String, u8>,
-}
+    client: reqwest::Client,
+    max_concurrency: usize,
+    queue: VecDeque<DownloadJob>,
 
-impl FileDownloader for Downloader {
-    fn new() -> Self {
-        Self::from_config(DownloaderConfig::default())
-    }
+    completed_count: usize,
+    active_jobs: usize,
+    failed_jobs: Vec<(usize, String)>,
 
-    async fn progress(&mut self) -> Result<DownloadState> {
-        while self.cursor != self.files.len() && self.s.available_permits() > 0 {
-            self.make_requests().await?;
-        }
-
-        let Some(task) = self.tasks.next().await else {
-            return Ok(DownloadState::Completed);
-        };
-
-        match task? {
-            Err(UraniumError::FilesDontMatch(objects)) => {
-                let mut exhausted = Vec::new();
-                for obj in objects {
-                    let entry = self
-                        .retries
-                        .entry(obj.url.clone())
-                        .or_insert(0);
-                    *entry += 1;
-                    if *entry > MAX_RETRIES {
-                        error!("Giving up on {:?} after {MAX_RETRIES} retries", obj.path);
-                        exhausted.push(obj);
-                    } else {
-                        self.files.push(obj);
-                    }
-                }
-                if !exhausted.is_empty() {
-                    return Err(UraniumError::FilesDontMatch(exhausted.into_boxed_slice()));
-                }
-            }
-            Err(e) => return Err(e),
-            Ok(_) => {}
-        }
-        Ok(DownloadState::Downloading)
-    }
-
-    /// Returns how many requests are left.
-    fn requests_left(&self) -> usize {
-        self.files.len() - self.cursor + self.tasks.len()
-    }
-
-    /// Returns how many files are in the files vector. The already downloaded
-    /// files are also taking into account.
-    fn len(&self) -> usize {
-        self.files.len()
-    }
-
-    /// Add an object to the files vector.
-    fn add_object(&mut self, obj: DownloadableObject) {
-        self.files.push(obj);
-    }
-
-    fn add_objects<T>(&mut self, objs: T)
-    where
-        T: IntoIterator<Item = DownloadableObject>,
-    {
-        self.files.extend(objs);
-    }
+    event_tx: mpsc::UnboundedSender<WorkerEvent>,
+    event_rx: mpsc::UnboundedReceiver<WorkerEvent>,
 }
 
 impl Downloader {
     /// Creates a new `Downloader` with explicit `config`.
     pub fn from_config(config: DownloaderConfig) -> Self {
-        let permits = config.max_concurrent();
-        info!("{permits} available permits");
-        Downloader {
-            files: vec![],
-            requester: reqwest::Client::new(),
-            cursor: 0,
-            s: Arc::new(Semaphore::new(permits)),
-            tasks: FuturesUnordered::new(),
-            retries: HashMap::new(),
+        let (tx, rx) = mpsc::unbounded_channel();
+
+        Self {
+            client: reqwest::Client::builder()
+                .pool_max_idle_per_host(10)
+                .http2_adaptive_window(true)
+                .connect_timeout(Duration::from_secs(10))
+                .read_timeout(Duration::from_secs(15))
+                .build()
+                .expect("failed to build HTTP client"),
+            max_concurrency: config.max_concurrent(),
+            queue: VecDeque::new(),
+            completed_count: 0,
+            active_jobs: 0,
+            failed_jobs: vec![],
+            event_tx: tx,
+            event_rx: rx,
         }
     }
 
-    /// Creates a new `Downloader` using the global thread limit (deprecated).
-    /// Prefer `from_config`.
-    pub fn with_global_threads() -> Self {
-        Self::from_config(DownloaderConfig::new(num_threads()))
+    fn spawn_task(&self, job: DownloadJob) {
+        let client = self.client.clone();
+        let tx = self.event_tx.clone();
+
+        tokio::spawn(async move {
+            let result = download_file(&client, &job).await;
+            let event = match result {
+                Ok(()) => WorkerEvent::Completed { id: job.id },
+                Err(e) => WorkerEvent::Failed {
+                    id: job.id,
+                    error: e,
+                },
+            };
+            // Ignore send error if Downloader was dropped (implicit cancellation)
+            let _ = tx.send(event);
+        });
     }
 
-    /// Improved semaphore acquisition with proper error handling
-    async fn acquire_semaphore(&self) -> Result<OwnedSemaphorePermit> {
-        self.s
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|e| UraniumError::other(format!("Failed to acquire semaphore: {e}")))
-    }
+    fn handle_event(&mut self, event: WorkerEvent) {
+        self.active_jobs = self
+            .active_jobs
+            .saturating_sub(1);
 
-    async fn get_next_chunk(&mut self) -> Vec<DownloadableObject> {
-        let remaining = self.files.len() - self.cursor;
-        if remaining == 0 {
-            return vec![];
+        match event {
+            WorkerEvent::Completed { .. } => self.completed_count += 1,
+            WorkerEvent::Failed { id, error } => self
+                .failed_jobs
+                .push((id, error)),
         }
-        let chunk_size = DEFAULT_CHUNK_SIZE.min(remaining);
-
-        let to_download: Vec<_> = self.files[self.cursor..]
-            .iter()
-            .take(chunk_size)
-            .par_bridge()
-            .filter(|obj| !matches!(verify_file_hash(&obj.path, &obj.hash), Ok(Some(true))))
-            .cloned()
-            .collect();
-
-        self.cursor += chunk_size;
-        let skipped = chunk_size - to_download.len();
-        if skipped != 0 {
-            info!("Skipping {} objs, already exists and hash matches", skipped);
-        }
-        to_download
-    }
-
-    async fn make_requests(&mut self) -> Result<DownloadState> {
-        let chunk = self.get_next_chunk().await;
-        let chunk_len = chunk.len();
-        if chunk.is_empty() {
-            return Ok(DownloadState::Completed);
-        }
-
-        let sem = self
-            .acquire_semaphore()
-            .await?;
-        let client = self.requester.clone();
-        // let task = tokio::spawn(async move { download_and_write(chunk,
-        // client, sem).await });
-        let task = tokio::spawn(download_and_write(chunk, client, sem));
-        self.tasks.push(task);
-
-        info!("Pushing new task with {} objects", chunk_len);
-        Ok(DownloadState::MakingRequests)
     }
 }
 
-async fn download_and_write(
-    objects: Vec<DownloadableObject>,
-    requester: reqwest::Client,
-    _sem: OwnedSemaphorePermit,
-) -> Result<()> {
-    let tasks = objects
-        .into_iter()
-        .map(|obj| async {
-            let response = match requester
-                .get(&obj.url)
-                .send()
-                .await
-            {
-                Ok(r) => r,
-                Err(e) => {
-                    error!("Request to {} failed: {e}", obj.url);
-                    return Err(UraniumError::FileNotMatch(obj));
-                }
-            };
-
-            download_single_file(response, obj).await
-        });
-
-    let errors: Box<[DownloadableObject]> = join_all(tasks)
+async fn download_file(client: &reqwest::Client, job: &DownloadJob) -> Result<(), String> {
+    let mut response = client
+        .get(&job.url)
+        .send()
         .await
-        .into_iter()
-        .flat_map(|e| match e {
-            Err(UraniumError::FileNotMatch(obj)) => Some(obj),
-            Err(error) => {
-                error!("Error with the response: {}", error);
-                None
-            }
-            _ => None,
-        })
-        .collect();
+        .and_then(|r| r.error_for_status())
+        .map_err(|e| format!("Error with job {} request: {}", job.url, e))?;
 
-    if !errors.is_empty() {
-        return Err(UraniumError::FilesDontMatch(errors));
+    // Write to a .part file first so partial downloads never corrupt final targets
+    let part_path = job
+        .dest
+        .with_extension("part");
+    if let Some(parent) = part_path.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| format!("Error creating path {:?}: {}", part_path, e))?;
     }
 
-    info!("Chunk wrote successfully!");
+    let mut file = File::create(&part_path)
+        .await
+        .map_err(|e| format!("Error creating file {:?}: {}", part_path, e))?;
+
+    // Stream chunks directly to disk without buffering the whole file in RAM
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| e.to_string())?
+    {
+        file.write_all(&chunk)
+            .await
+            .map_err(|e| format!("Error writing chunk {:?}: {}", job.dest, e))?;
+    }
+
+    file.flush()
+        .await
+        .map_err(|e| format!("Error flushing file {:?}: {}", job.dest, e))?;
+
+    // Atomically move .part to final destination
+    tokio::fs::rename(&part_path, &job.dest)
+        .await
+        .map_err(|e| format!("Error renaming file {:?}: {}", job.dest, e))?;
+
     Ok(())
 }
 
-/// Returns:
-/// - `Ok(Some(true))` — file exists and hash matches
-/// - `Ok(Some(false))` — file exists but hash doesn't match
-/// - `Ok(None)` — no hash provided, can't verify
-/// - `Err(e)` — IO error reading the file
-fn verify_file_hash(path: &Path, expected_hash: &Option<HashType>) -> Result<Option<bool>> {
-    if !path.exists() {
-        return Ok(None);
+impl FileDownloader for Downloader {
+    fn new() -> Self {
+        let max_con: usize = NTHREADS
+            .try_read()
+            .map(|l| *l)
+            .unwrap_or(DEFAULT_NTHREADS)
+            + 8;
+
+        Self::from_config(DownloaderConfig::new(max_con))
     }
 
-    let Some(HashType::Sha1(expected)) = expected_hash else {
-        return Ok(None);
-    };
-
-    let mut file = std::fs::File::open(path)?;
-    let mut hasher = sha1::Sha1::new();
-    let mut buffer = [0u8; 65536];
-    loop {
-        let n = file.read(&mut buffer)?;
-        if n == 0 {
-            break;
+    async fn progress(&mut self) -> crate::error::Result<ProgressStatus> {
+        // 1. Drain all finished/failed events without blocking
+        while let Ok(event) = self.event_rx.try_recv() {
+            self.handle_event(event)
         }
-        hasher.update(&buffer[..n]);
-    }
-    let actual = bytes_to_hex(&hasher.finalize());
 
-    Ok(Some(&actual == expected))
-}
-
-async fn download_single_file(response: Response, obj: DownloadableObject) -> Result<()> {
-    if !response.status().is_success() {
-        error!(
-            "{} returned status {} for {:?}",
-            obj.url,
-            response.status(),
-            obj.path
-        );
-        return Err(UraniumError::FileNotMatch(obj));
-    }
-
-    let expected_size = response.content_length();
-    let mut bytes_stream = response.bytes_stream();
-    if let Some(parent) = obj.path.parent()
-        && let Err(e) = create_dir_all(parent)
-    {
-        error!("Can not create directories for {:?}: {}", obj.path, e);
-        return Err(UraniumError::FileNotMatch(obj));
-    }
-
-    let file = match tokio::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&obj.path)
-        .await
-    {
-        Err(e) => {
-            error!("Can not open {:?}: {}", obj.path, e);
-            return Err(UraniumError::FileNotMatch(obj));
+        // 2. Fill available concurrency slots
+        while self.active_jobs < self.max_concurrency {
+            let Some(job) = self.queue.pop_front() else {
+                break;
+            };
+            self.active_jobs += 1;
+            self.spawn_task(job);
         }
-        Ok(f) => f,
-    };
 
-    let mut file = tokio::io::BufWriter::with_capacity(BUFFER_SIZER, file);
+        if self.queue.is_empty() && self.active_jobs == 0 {
+            return Ok(ProgressStatus::Finished {
+                completed: self.completed_count,
+                failed: std::mem::take(&mut self.failed_jobs),
+            });
+        }
+        // 3. Park at 0% CPU until at least one worker finishes
+        if let Some(event) = self.event_rx.recv().await {
+            self.handle_event(event);
+        }
 
-    let mut total = 0;
-    let mut hasher = sha1::Sha1::new();
-
-    while let Some(item) = bytes_stream.next().await {
-        let chunk = match item {
-            Err(e) => {
-                error!("Error reading stream for {:?}: {}", obj.path, e);
-                return Err(UraniumError::FileNotMatch(obj));
-            }
-            Ok(c) => c,
-        };
-        match file.write_all(&chunk).await {
-            Err(e) => {
-                error!("Can not write in {:?}: {}", obj.path, e);
-                return Err(UraniumError::FileNotMatch(obj));
-            }
-            Ok(_) => total += chunk.len(),
-        };
-        hasher.update(chunk);
+        Ok(ProgressStatus::InProgress {
+            active: self.active_jobs,
+            queued: self.queue.len(),
+            completed: self.completed_count,
+            failed: self.failed_jobs.len(),
+        })
     }
 
-    if let Err(e) = file.flush().await {
-        error!("Can not flush {:?}: {}", obj.path, e);
-        return Err(UraniumError::FileNotMatch(obj));
+    fn requests_left(&self) -> usize {
+        self.queue.len() + self.active_jobs
     }
-    let file_hash = bytes_to_hex(&hasher.finalize());
 
-    let hash_ok = obj
-        .hash
-        .as_ref()
-        .is_none_or(|x| match x {
-            HashType::Sha1(h) => h == &file_hash,
-        });
-    let size_ok = expected_size.is_none_or(|expected| total == expected as usize);
+    fn len(&self) -> usize {
+        self.queue.len() + self.completed_count + self.failed_jobs.len() + self.active_jobs
+    }
 
-    if hash_ok && size_ok {
-        Ok(())
-    } else {
-        error!("{:?}'s hash doesn't match!", obj.path);
-        Err(UraniumError::FileNotMatch(obj))
+    fn add_object(&mut self, obj: DownloadableObject) {
+        let x = DownloadJob {
+            id: self.completed_count + self.queue.len() + self.failed_jobs.len() + self.active_jobs,
+            url: obj.url,
+            dest: obj.path,
+            expected_bytes: obj.hash,
+        };
+        self.queue.push_back(x);
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use mine_data_structs::minecraft::{
-        Artifact, AssetIndex, Library, LibraryDownloads, ObjectData,
-    };
+    use std::collections::HashSet;
+    use std::path::Path;
 
     use super::*;
+    use crate::engine::DownloadableObject;
+    use crate::test_support::TestResult;
 
-    #[test]
-    fn from_library_with_downloads() {
-        let lib = Library {
-            name: "org.example:test:1.0".into(),
-            downloads: Some(LibraryDownloads {
-                artifact: Artifact {
-                    path: PathBuf::from("org/example/test/1.0/test.jar"),
-                    sha1: "abcdef1234567890".into(),
-                    size: 1024,
-                    url: "https://example.com/test.jar".into(),
-                },
-                classifiers: None,
-            }),
-            rules: None,
-        };
-
-        let obj = DownloadableObject::from(&lib);
-        assert_eq!(obj.url, "https://example.com/test.jar");
-        assert_eq!(obj.path, PathBuf::from("org/example/test/1.0/test.jar"));
-        assert!(matches!(obj.hash, Some(HashType::Sha1(ref h)) if h == "abcdef1234567890"));
-    }
-
-    #[test]
-    fn from_object_data_constructs_correctly() {
-        let data = ObjectData {
-            hash: "a1b2c3d4e5f6a7b8c9d0".into(),
-            size: 512,
-        };
-
-        let obj = DownloadableObject::from(&data);
-        assert_eq!(
-            obj.url,
-            "https://resources.download.minecraft.net/a1/a1b2c3d4e5f6a7b8c9d0"
-        );
-        assert_eq!(obj.path, PathBuf::from("a1/a1b2c3d4e5f6a7b8c9d0"));
-        assert!(matches!(obj.hash, Some(HashType::Sha1(ref h)) if h == "a1b2c3d4e5f6a7b8c9d0"));
-    }
-
-    #[test]
-    fn from_asset_index_uses_id_as_path() {
-        let index = AssetIndex {
-            id: "19".into(),
-            sha1: "fff000fff000".into(),
-            size: 4096,
-            total_size: 100_000,
-            url: "https://example.com/index.json".into(),
-        };
-
-        let obj = DownloadableObject::from(&index);
-        assert_eq!(obj.url, "https://example.com/index.json");
-        assert_eq!(obj.path, PathBuf::from("19"));
-        assert!(matches!(obj.hash, Some(HashType::Sha1(ref h)) if h == "fff000fff000"));
-    }
-
-    #[test]
-    fn downloadable_object_name_returns_filename() {
-        let obj = DownloadableObject::new(
-            "https://example.com/test.jar",
-            &PathBuf::from("/some/path/test.jar"),
-            None,
-        );
-        assert_eq!(obj.name(), Some("test.jar"));
-    }
-
-    #[test]
-    fn downloadable_object_name_on_dir_returns_none() {
-        // "/" has no file_name → None, while "/some/path/" would return
-        // Some("path")
-        let obj = DownloadableObject::new("https://example.com/test", &PathBuf::from("/"), None);
-        assert!(obj.name().is_none());
-    }
-
-    #[test]
-    #[should_panic(expected = "Library must have downloads")]
-    fn from_library_without_downloads_panics() {
-        let lib = Library {
-            name: "empty:lib:1.0".into(),
-            downloads: None,
-            rules: None,
-        };
-        let _ = DownloadableObject::from(&lib);
-    }
-
-    #[test]
-    fn verify_file_hash_none_for_missing_file() {
-        let result = verify_file_hash(
-            &PathBuf::from("/nonexistent/path/file.jar"),
-            &Some(HashType::Sha1("abc".into())),
-        );
-        assert!(matches!(result, Ok(None)));
-    }
-
-    #[test]
-    fn verify_file_hash_none_when_no_hash_provided() {
-        let result = verify_file_hash(&PathBuf::from("/nonexistent/path/file.jar"), &None);
-        assert!(matches!(result, Ok(None)));
-    }
-
-    #[test]
-    fn downloadable_object_new_sets_fields() {
-        let obj = DownloadableObject::new(
-            "https://example.com/file.txt",
-            &PathBuf::from("/tmp/file.txt"),
+    fn sample_obj(name: &str) -> DownloadableObject {
+        DownloadableObject::new(
+            &format!("https://example.com/{name}"),
+            Path::new(&format!("/tmp/{name}")),
             Some(HashType::Sha1("deadbeef".into())),
+        )
+    }
+
+    #[test]
+    fn new_downloader_starts_empty() {
+        let dl = Downloader::new();
+        assert!(dl.is_empty());
+        assert_eq!(dl.len(), 0);
+        assert_eq!(dl.requests_left(), 0);
+        assert_eq!(dl.active_jobs, 0);
+        assert_eq!(dl.completed_count, 0);
+        assert!(dl.failed_jobs.is_empty());
+    }
+
+    #[tokio::test]
+    async fn empty_progress_returns_finished_immediately() -> TestResult<()> {
+        let mut dl = Downloader::new();
+        let status = dl.progress().await?;
+        assert!(matches!(
+            status,
+            ProgressStatus::Finished {
+                completed: 0,
+                ref failed
+            } if failed.is_empty()
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn add_object_and_add_objects_update_queue_and_counts() {
+        let mut dl = Downloader::new();
+        dl.add_object(sample_obj("a.jar"));
+        dl.add_objects([sample_obj("b.jar"), sample_obj("c.jar")]);
+
+        assert!(!dl.is_empty());
+        assert_eq!(dl.len(), 3);
+        assert_eq!(dl.requests_left(), 3);
+
+        let ids: HashSet<usize> = dl.queue.iter().map(|j| j.id).collect();
+        assert_eq!(ids.len(), 3, "each queued job should have a unique id");
+    }
+
+    #[test]
+    fn handle_event_updates_completed_and_failed_counts() {
+        let mut dl = Downloader::new();
+        dl.active_jobs = 2;
+
+        dl.handle_event(WorkerEvent::Completed { id: 0 });
+        assert_eq!(dl.active_jobs, 1);
+        assert_eq!(dl.completed_count, 1);
+        assert!(dl.failed_jobs.is_empty());
+
+        dl.handle_event(WorkerEvent::Failed {
+            id: 1,
+            error: "404 not found".into(),
+        });
+        assert_eq!(dl.active_jobs, 0);
+        assert_eq!(dl.completed_count, 1);
+        assert_eq!(dl.failed_jobs, vec![(1, "404 not found".into())]);
+    }
+
+    #[test]
+    fn handle_event_saturates_active_jobs_at_zero() {
+        let mut dl = Downloader::new();
+        dl.active_jobs = 0;
+
+        dl.handle_event(WorkerEvent::Completed { id: 0 });
+        assert_eq!(dl.active_jobs, 0);
+        assert_eq!(dl.completed_count, 1);
+    }
+
+    #[test]
+    fn len_and_requests_left_account_for_active_jobs() {
+        let mut dl = Downloader::new();
+        dl.add_objects([sample_obj("a.jar"), sample_obj("b.jar"), sample_obj("c.jar")]);
+
+        // Simulate 2 jobs popped from the queue and currently in-flight.
+        let _ = dl.queue.pop_front();
+        let _ = dl.queue.pop_front();
+        dl.active_jobs = 2;
+
+        // Total jobs should stay 3 (1 queued + 2 active), and 3 jobs are still unfinished.
+        assert_eq!(dl.len(), 3, "len() should include active in-flight jobs");
+        assert_eq!(
+            dl.requests_left(),
+            3,
+            "requests_left() should include active in-flight jobs"
         );
-        assert_eq!(obj.url, "https://example.com/file.txt");
-        assert_eq!(obj.path, PathBuf::from("/tmp/file.txt"));
-        assert!(matches!(obj.hash, Some(HashType::Sha1(ref h)) if h == "deadbeef"));
+    }
+
+    #[test]
+    fn add_object_assigns_unique_ids_while_jobs_are_active_or_failed() {
+        let mut dl = Downloader::new();
+        dl.add_objects([sample_obj("a.jar"), sample_obj("b.jar")]);
+        let first = dl.queue.pop_front().expect("first job");
+        let second = dl.queue.pop_front().expect("second job");
+        dl.active_jobs = 1; // `first` is still in-flight
+        dl.failed_jobs.push((second.id, "timeout".into())); // `second` failed
+
+        dl.add_object(sample_obj("c.jar"));
+        let third = dl.queue.pop_front().expect("third job");
+
+        assert_ne!(
+            third.id, first.id,
+            "new job id must not collide with active job id"
+        );
+        assert_ne!(
+            third.id, second.id,
+            "new job id must not collide with failed job id"
+        );
+    }
+
+    #[tokio::test]
+    async fn progress_drains_worker_events_and_finishes_with_failures() -> TestResult<()> {
+        let mut dl = Downloader::new();
+        dl.active_jobs = 2;
+        dl.event_tx.send(WorkerEvent::Completed { id: 0 })?;
+        dl.event_tx.send(WorkerEvent::Failed {
+            id: 1,
+            error: "boom".into(),
+        })?;
+
+        let status = dl.progress().await?;
+        match status {
+            ProgressStatus::Finished { completed, failed } => {
+                assert_eq!(completed, 1);
+                assert_eq!(failed, vec![(1, "boom".to_owned())]);
+            }
+            other => return Err(format!("expected Finished, got {other:?}").into()),
+        }
+        assert!(dl.failed_jobs.is_empty());
+        Ok(())
     }
 }

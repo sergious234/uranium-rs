@@ -1,6 +1,4 @@
-// region:    --- Modules
 use std::sync::RwLock;
-// endregion: --- Modules
 
 /// Configuration for downloaders.
 #[derive(Debug, Clone, Copy)]
@@ -19,7 +17,7 @@ impl Default for DownloaderConfig {
 
 impl DownloaderConfig {
     pub fn new(max_concurrent: usize) -> Self {
-        Self { max_concurrent }
+        Self { max_concurrent: max_concurrent.max(1) }
     }
 
     #[must_use]
@@ -34,7 +32,6 @@ impl DownloaderConfig {
     }
 }
 
-// region:    --- Globals (deprecated, kept for compat)
 
 /// In case `NTHREADS` can't be read this value is returned.
 pub const DEFAULT_NTHREADS: usize = 8;
@@ -59,4 +56,30 @@ pub fn set_global_threads(t: usize) -> Option<()> {
     Some(())
 }
 
-// endregion: --- Globals
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn downloader_config_default_uses_default_nthreads() {
+        let cfg = DownloaderConfig::default();
+        assert_eq!(cfg.max_concurrent(), DEFAULT_NTHREADS);
+    }
+
+    #[test]
+    fn downloader_config_with_max_concurrent_clamps_zero_to_one() {
+        let cfg = DownloaderConfig::default().with_max_concurrent(0);
+        assert_eq!(cfg.max_concurrent(), 1);
+        assert_eq!(cfg.with_max_concurrent(16).max_concurrent(), 16);
+    }
+
+    #[test]
+    fn downloader_config_new_clamps_zero_to_one() {
+        // Passing 0 to a semaphore would deadlock downloads.
+        let cfg = DownloaderConfig::new(0);
+        assert!(
+            cfg.max_concurrent() >= 1,
+            "DownloaderConfig::new(0) should clamp to at least 1"
+        );
+    }
+}
