@@ -8,7 +8,7 @@ Rust library (`edition = "2024"`, `#![forbid(unsafe_code)]`). No binary. Entry: 
 
 ## Commands
 
-- Fast verify: `cargo check` then `cargo test --lib` (31 unit tests).
+- Fast verify: `cargo check` then `cargo test --lib` (81 unit tests).
 - Offline integration: `cargo test --test maker` (uses `tempfile`, no network).
 - Single test: `cargo test --lib <name>` or `cargo test --test maker make_with_extension`.
 - Gated tests: `cargo test --features integration-tests --test <name>` (`#![cfg(feature = "integration-tests")]`). Cheap (metadata only): `minecraft_progress`, `rinth_vanilla_progress`, `rinth_loader`. Expensive, avoid unless asked: `installation_verification` (downloads real Minecraft `1.21.7`), `runtime`, `rinth_installer`.
@@ -17,12 +17,12 @@ Rust library (`edition = "2024"`, `#![forbid(unsafe_code)]`). No binary. Entry: 
 
 ## Formatter (non-obvious)
 
-- `rustfmt.toml` sets `unstable_features = true` → stable `cargo fmt` fails. Use `cargo +nightly fmt`. Keep `max_width = 100`, `StdExternalCrate` import grouping, `// region: --- X` / `// endregion` markers.
+- `rustfmt.toml` sets `unstable_features = true` → stable `cargo fmt` fails. Use `cargo +nightly fmt`. Keep `max_width = 100`, `StdExternalCrate` import grouping.
 
 ## Architecture
 
-- `src/engine/` — `FileDownloader` trait + `Downloader` (`from_config(DownloaderConfig)` preferred). Writes are truncate-in-place (mode bits survive); empty files never hash-match, so they stay queued.
-- `src/minecraft/installer.rs` — `MinecraftDownloader<T: FileDownloader + Send>` facade; phases in `assets.rs`, `client.rs`, `libraries.rs`, `runtime/`, `verify/`, dispatched via `steps.rs:InstallStep/InstallCtx`. States: `GettingSources → DownloadingVersion → DownloadingAssets → DownloadingLibraries → DownloadingRuntime → CheckingFiles → Completed`. Only the asset/library arms drain per-batch via `downloader.progress()`; `DownloadingRuntime` (`RuntimeDownloader::start_with`) is still a one-shot drain — known gap, do not "fix" unasked.
+- `src/engine/` — `types.rs` (`FileDownloader` trait, `ProgressStatus`, `DownloadableObject`, `HashType`), event-driven `Downloader` (`downloader.rs`, streams `.part` files + atomic rename, `from_config(DownloaderConfig)`), and deprecated `LegacyDownloader` (`legacy.rs`, chunked + truncate-in-place).
+- `src/minecraft/installer.rs` — async `Installer` (`tokio::sync::watch` channel, `InstallState`, `next_state()`); phases in `assets.rs`, `client.rs`, `libraries.rs`, and internal `runtime/` and `verify/` modules, dispatched via `steps.rs:InstallCtx`.
 - `src/modpacks/rinth/installer.rs` — `RinthInstaller<T: FileDownloader>` facade with `progress()`/`start()`; `Side` fixed at construction; terminal state always `Completed`, launch target via `installed_profile_id()` getter, phase strings via `RinthInstallState::as_str()`. `VanillaStep` is stateful (persisted `vanilla` field, ctx built inline — `ctx()` takes `&mut self`); `requests_left()` delegates to the vanilla queue during `InstallingMinecraft`.
 - `src/modpacks/{rinth,curse}/` — separate products, intentionally **not** deduplicated. New source = new subdir + register in `src/modpacks/mod.rs` (OCP). Canonical `ensure_pack_dirs` is `modpacks::common` (re-exported via `modpacks/mod.rs`); `crate::common` holds only `constants`/`fs`/`hash`.
 - `src/modpacks/rinth/loaders/` — Fabric/Quilt install from vendor `/profile/json`; Forge/NeoForge are stubs returning "not supported yet" errors.
