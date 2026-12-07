@@ -54,7 +54,7 @@ pub(crate) fn copy_overrides(tmp: Option<&Path>, dest: &Path, side: Side) -> Res
             let rel = path
                 .strip_prefix(&src)
                 .map_err(|_| {
-                    crate::error::UraniumError::OtherWithReason(
+                    crate::error::UraniumError::Other(
                         "override file outside pack dir".to_string(),
                     )
                 })?;
@@ -74,8 +74,6 @@ pub(crate) fn copy_overrides(tmp: Option<&Path>, dest: &Path, side: Side) -> Res
     }
     Ok(())
 }
-
-// region:    --- Tests
 
 #[cfg(test)]
 mod tests {
@@ -134,5 +132,3 @@ mod tests {
         Ok(())
     }
 }
-
-// endregion: --- Tests

@@ -15,12 +15,12 @@ pub enum UraniumError {
     WrongModpackFormat,
     #[error("File `{0}` not found")]
     FileNotFound(String),
-    #[error("Can't create dir: `{0}`")]
-    CantCreateDir(&'static str),
-    #[error("Error while writing the files: `{0}`")]
-    WriteError(std::io::Error),
-    #[error("IO Error: `{0}`")]
-    IOError(std::io::Error),
+    #[error("IO Error: `{context}` `{source}`")]
+    Io {
+        context: String,
+        #[source]
+        source: std::io::Error,
+    },
     #[error("Error downloading files")]
     DownloadError,
     #[error("Error making the requests: `{0}`")]
@@ -33,23 +33,56 @@ pub enum UraniumError {
     ZipError(zip::result::ZipError),
     #[error("Can't compress the modpack")]
     CantCompress,
-    #[error("Can't remove temp JSON file")]
-    CantRemoveJSON,
-    #[error("Can't read mods dir")]
-    CantReadModsDir,
     #[error("Error in async task")]
     AsyncRuntimeError,
-    #[error("Error")]
-    Other,
     #[error("Error: `{0}`")]
-    OtherWithReason(String),
+    Other(String),
     #[error("Serialization error: `{0}`")]
     SerdeError(SerdeError),
 }
 
+pub(crate) trait IoContext<T> {
+    /// Wraps an I/O error with a lazily evaluated context message.
+    ///
+    /// The closure `f` is only called if the result is an `Err`, avoiding
+    /// unnecessary string allocations on the success path.
+    ///
+    /// # Examples
+    ///
+    /// ```no_run
+    /// use std::path::Path;
+    /// use crate::error::{IoContext, UraniumError};
+    ///
+    /// async fn create_client(path: &Path) -> Result<(), UraniumError> {
+    ///     tokio::fs::File::create(path)
+    ///         .await
+    ///         .io_context(|| format!("couldn't create client file {}", path.display()))?;
+    ///     Ok(())
+    /// }
+    /// ```
+    fn io_context<F, S>(self, f: F) -> Result<T>
+    where
+        F: FnOnce() -> S,
+        S: Into<String>;
+}
+
+
+impl<T> IoContext<T> for std::io::Result<T> {
+    fn io_context<F, S>(self, f: F) -> Result<T>
+    where
+        F: FnOnce() -> S,
+        S: Into<String>,
+    {
+        self.map_err(|source| UraniumError::Io {
+            context: f().into(),
+            source,
+        })
+    }
+}
+
 impl UraniumError {
     pub fn other<T: ToString>(msg: T) -> Self {
-        Self::OtherWithReason(msg.to_string())
+        Self::Other(msg.to_string())
     }
 }
 
@@ -61,16 +94,15 @@ impl From<reqwest::Error> for UraniumError {
 
 impl From<InvalidHeaderValue> for UraniumError {
     fn from(_value: InvalidHeaderValue) -> Self {
-        UraniumError::Other
+        UraniumError::Other("No context was added".into())
     }
 }
 
 impl From<std::io::Error> for UraniumError {
     fn from(value: std::io::Error) -> Self {
-        type Ioe = std::io::ErrorKind;
-        match value.kind() {
-            Ioe::PermissionDenied | Ioe::NotFound => UraniumError::WriteError(value),
-            _ => UraniumError::IOError(value),
+        UraniumError::Io {
+            context: "No context was added".to_string(),
+            source: value,
         }
     }
 }

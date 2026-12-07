@@ -24,39 +24,29 @@ impl LoaderInstallStep for NeoForgeStep {
     }
 }
 
-// region:    --- Tests
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    type TestResult<T> = core::result::Result<T, Box<dyn std::error::Error>>;
+    use crate::test_support::{FakeDownloader, TestResult};
 
     #[tokio::test]
     async fn neoforge_is_unsupported() -> TestResult<()> {
         let tmp = tempfile::tempdir()?;
         let requester = reqwest::Client::new();
-        let mut dl = crate::engine::Downloader::new();
+        let mut dl = FakeDownloader::new();
         let mut ctx = LoaderCtx {
             instance_dir: tmp.path(),
             mc_version: "1.21",
-            loader_version: "21.0.0",
+            loader_version: "21.0.1",
             downloader: &mut dl,
             requester: &requester,
         };
-        let err = match NeoForgeStep
+        let err = NeoForgeStep
             .install(&mut ctx)
             .await
-        {
-            Err(e) => e,
-            Ok(_) => return Err("should fail".into()),
-        };
-        assert!(
-            err.to_string()
-                .contains("not supported yet")
-        );
+            .expect_err("neoforge stub should return unsupported error");
+        assert!(err.to_string().contains("not supported yet"));
+        assert_eq!(NeoForgeStep.loader(), LoaderKind::NeoForge);
         Ok(())
     }
 }
-
-// endregion: --- Tests

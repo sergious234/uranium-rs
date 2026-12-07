@@ -10,7 +10,7 @@ use rrhodium::{SearchBuilder, SearchType};
 
 use crate::common::constants::{MRPACK, OVERRIDES_FOLDER, RINTH_JSON};
 use crate::common::hash::rinth_hash;
-use crate::error::{Result, UraniumError};
+use crate::error::{IoContext, Result, UraniumError};
 
 #[derive(Clone, Copy)]
 pub enum State {
@@ -151,18 +151,16 @@ impl ModpackMaker {
     /// This function will panic when path is not a dir.
     fn read_mods(&mut self) -> Result<impl Iterator<Item = HashPath> + 'static> {
         if !self.path.is_dir() {
-            return Err(UraniumError::CantReadModsDir);
+            return Err(UraniumError::other(
+                "The provided path is not a dir {self.path:?}",
+            ));
         }
 
         let mods_path = self.path.join("mods/");
 
-        let entries = match read_dir(&mods_path) {
-            Ok(e) => e,
-            Err(e) => {
-                error!("Error reading the directory: {}", e);
-                return Err(UraniumError::IOError(e));
-            }
-        };
+        let entries = read_dir(&mods_path)
+            .io_context(|| format!("Error reading the mods directory {mods_path:?}"))
+            .inspect_err(|e| error!("{}", e))?;
 
         let mut hashes = Vec::new();
         for entry in entries.flatten() {
@@ -191,9 +189,7 @@ impl ModpackMaker {
             let path = entry.path();
             let name = path
                 .strip_prefix(&self.path)
-                .map_err(|_| {
-                    UraniumError::OtherWithReason("file outside modpack path".to_string())
-                })?;
+                .map_err(|_| UraniumError::Other("file outside modpack path".to_string()))?;
 
             if path.is_file() {
                 Self::add_file_to_zip(&mut zip, path, options)?;
@@ -213,9 +209,7 @@ impl ModpackMaker {
                     let file_name = m
                         .path
                         .file_name()
-                        .ok_or(UraniumError::OtherWithReason(
-                            "mod has no file name".to_string(),
-                        ))?;
+                        .ok_or(UraniumError::Other("mod has no file name".to_string()))?;
                     let path = PathBuf::new()
                         .join(OVERRIDES_FOLDER)
                         .join(file_name);

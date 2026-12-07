@@ -30,3 +30,42 @@ fn get_sha1_from_file<I: AsRef<Path>>(path: I) -> Result<String> {
 pub fn rinth_hash(path: &Path) -> Result<String> {
     get_sha1_from_file(path)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::TestResult;
+
+    #[test]
+    fn bytes_to_hex_formats_lowercase_with_leading_zeros() {
+        assert_eq!(bytes_to_hex(&[0x00, 0x0a, 0x1f, 0xff]), "000a1fff");
+        assert_eq!(bytes_to_hex(&[]), "");
+    }
+
+    #[test]
+    fn rinth_hash_computes_known_sha1_vectors() -> TestResult<()> {
+        let dir = tempfile::tempdir()?;
+
+        let empty = dir.path().join("empty.bin");
+        std::fs::write(&empty, b"")?;
+        assert_eq!(
+            rinth_hash(&empty)?,
+            "da39a3ee5e6b4b0d3255bfef95601890afd80709"
+        );
+
+        let hello = dir.path().join("hello.txt");
+        std::fs::write(&hello, b"hello world")?;
+        assert_eq!(
+            rinth_hash(&hello)?,
+            "2aae6c35c94fcfb415dbe95f408b9ce91ee846ed"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn rinth_hash_errors_on_missing_file() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let missing = dir.path().join("does-not-exist.jar");
+        assert!(rinth_hash(&missing).is_err());
+    }
+}
